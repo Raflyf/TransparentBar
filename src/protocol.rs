@@ -263,33 +263,52 @@ pub struct OwnerSecurityAttributes {
 impl OwnerSecurityAttributes {
     #[allow(dead_code)]
     pub fn current_user() -> Result<Self> {
-        unsafe {
-            let token_buf = current_user_token_buffer()?;
-            let sid = token_user_sid(&token_buf)?;
+        Self::from_sddl_template("D:P(A;;GA;;;{SID})")
+    }
+
+    /// Protected DACL limited to the current user SID plus a Medium Mandatory Label
+    /// (No-Write-Up) so Low-IL and AppContainer sandboxes cannot write to the IPC pipe.
+    #[allow(dead_code)]
+    pub fn current_user_ipc() -> Result<Self> {
+        Self::from_sddl_template("D:P(A;;GA;;;{SID})S:(ML;;NW;;;ME)")
+            .or_else(|_| Self::current_user())
+    }
+
+    #[allow(dead_code)]
+    fn from_sddl_template(template: &str) -> Result<Self> {
+        let token_buf = current_user_token_buffer()?;
+        let sid = token_user_sid(&token_buf)?;
+        // SAFETY: `sid` points into `token_buf`, which stays live through conversion;
+        // the returned `PWSTR` is released via `LocalFree` before leaving scope.
+        let sid_string = unsafe {
             let mut sid_pwstr = PWSTR::null();
             ConvertSidToStringSidW(sid, &mut sid_pwstr)?;
-            let sid_string = sid_pwstr.to_string();
+            let converted = sid_pwstr.to_string();
             let _ = LocalFree(HLOCAL(sid_pwstr.0.cast()));
-            let sid_string = sid_string.map_err(|_| Error::from(E_FAIL))?;
-
-            let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid_string})")
-                .encode_utf16()
-                .chain([0])
-                .collect();
-            let mut sd = PSECURITY_DESCRIPTOR::default();
+            converted.map_err(|_| Error::from(E_FAIL))?
+        };
+        let sddl: Vec<u16> = template
+            .replace("{SID}", &sid_string)
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl` is a valid NUL-terminated UTF-16 SDDL string; on success `sd` is owned
+        // by the returned `OwnerSecurityAttributes` and freed in `Drop`.
+        unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 PCWSTR(sddl.as_ptr()),
                 SDDL_REVISION_1,
                 &mut sd,
                 None,
             )?;
-            let attrs = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0,
-                bInheritHandle: FALSE,
-            };
-            Ok(Self { sd, attrs })
         }
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: FALSE,
+        };
+        Ok(Self { sd, attrs })
     }
 
     #[allow(dead_code)]

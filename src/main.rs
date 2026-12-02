@@ -1,10 +1,14 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -53,6 +57,7 @@ const MENU_MESSAGE: u32 = WM_APP + 4;
 const UPDATE_MESSAGE: u32 = WM_APP + 6;
 const POWER_PAUSE_MESSAGE: u32 = WM_APP + 7;
 const POWER_RESUME_MESSAGE: u32 = WM_APP + 8;
+const IPC_COMMAND_MESSAGE: u32 = WM_APP + 9;
 const CONNECTOR_FAST_MS: u32 = 16;
 const CONNECTOR_SETTLED_MS: u32 = 64;
 const CONNECTOR_QUIESCENT_MS: u32 = 250;
@@ -83,6 +88,7 @@ static CONNECTOR_TIMER_MS: AtomicU32 = AtomicU32::new(0);
 
 mod connector;
 mod icon;
+mod menu_ipc;
 mod protocol;
 mod updater;
 use protocol::{
@@ -954,48 +960,111 @@ fn add_tray(hwnd: HWND, application_icon: HICON) -> Result<()> {
     Ok(())
 }
 
-fn menu(hwnd: HWND, point: POINT) -> Result<usize> {
-    apply_menu_theme();
+fn is_valid_menu_command(id: usize) -> bool {
+    matches!(
+        id,
+        STARTUP
+            | ABOUT
+            | EXIT
+            | CONNECTOR
+            | UPDATE
+            | SUPPORT
+            | AUTO_UPDATE
+            | SOLID_MAXIMIZED
+            | PAUSE_TRANSPARENCY
+    )
+}
+
+fn build_menu_items() -> Result<Vec<menu_ipc::MenuItemSpec>> {
     let enabled = startup_enabled()?;
     let connector = settings_flag(CONNECTOR_VALUE, true)?;
     let solid_maximized = settings_flag(SOLID_MAXIMIZED_VALUE, false)?;
     let pause_transparency = settings_flag(PAUSE_VALUE, false)?;
     let auto_update = settings_flag(AUTO_UPDATE_VALUE, true)?;
+    let update_label = match updater::available_tag() {
+        Some(tag) => format!("&Update available ({tag})"),
+        None => "&Check for updates".to_owned(),
+    };
+    Ok(vec![
+        menu_ipc::MenuItemSpec {
+            id: PAUSE_TRANSPARENCY,
+            label: "Paus&e transparency".to_owned(),
+            checked: pause_transparency,
+            separator_before: false,
+        },
+        menu_ipc::MenuItemSpec {
+            id: SOLID_MAXIMIZED,
+            label: "Solid on &maximized window".to_owned(),
+            checked: solid_maximized,
+            separator_before: false,
+        },
+        menu_ipc::MenuItemSpec {
+            id: CONNECTOR,
+            label: "&Taskbar connector".to_owned(),
+            checked: connector,
+            separator_before: false,
+        },
+        menu_ipc::MenuItemSpec {
+            id: STARTUP,
+            label: "Run at &sign-in".to_owned(),
+            checked: enabled,
+            separator_before: true,
+        },
+        menu_ipc::MenuItemSpec {
+            id: AUTO_UPDATE,
+            label: "Check updates at &launch".to_owned(),
+            checked: auto_update,
+            separator_before: false,
+        },
+        menu_ipc::MenuItemSpec {
+            id: UPDATE,
+            label: update_label,
+            checked: false,
+            separator_before: true,
+        },
+        menu_ipc::MenuItemSpec {
+            id: ABOUT,
+            label: "&About / license".to_owned(),
+            checked: false,
+            separator_before: false,
+        },
+        menu_ipc::MenuItemSpec {
+            id: SUPPORT,
+            label: "&Buy me a coffee".to_owned(),
+            checked: false,
+            separator_before: false,
+        },
+        menu_ipc::MenuItemSpec {
+            id: EXIT,
+            label: "E&xit".to_owned(),
+            checked: false,
+            separator_before: false,
+        },
+    ])
+}
+
+fn menu(hwnd: HWND, point: POINT) -> Result<usize> {
+    apply_menu_theme();
+    let items = build_menu_items()?;
     unsafe {
         let popup = CreatePopupMenu()?;
         let result = (|| {
             let check = |on| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
-            AppendMenuW(
-                popup,
-                check(pause_transparency),
-                PAUSE_TRANSPARENCY,
-                w!("Paus&e transparency"),
-            )?;
-            AppendMenuW(
-                popup,
-                check(solid_maximized),
-                SOLID_MAXIMIZED,
-                w!("Solid on &maximized window"),
-            )?;
-            AppendMenuW(popup, check(connector), CONNECTOR, w!("&Taskbar connector"))?;
-            AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
-            AppendMenuW(popup, check(enabled), STARTUP, w!("Run at &sign-in"))?;
-            AppendMenuW(
-                popup,
-                check(auto_update),
-                AUTO_UPDATE,
-                w!("Check updates at &launch"),
-            )?;
-            AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
-            if let Some(tag) = updater::available_tag() {
-                let label = wide(std::ffi::OsStr::new(&format!("&Update available ({tag})")));
-                AppendMenuW(popup, MF_STRING, UPDATE, PCWSTR(label.as_ptr()))?;
-            } else {
-                AppendMenuW(popup, MF_STRING, UPDATE, w!("&Check for updates"))?;
+            for item in &items {
+                if item.separator_before {
+                    AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+                }
+                let label = wide(std::ffi::OsStr::new(&item.label));
+                let flags = if matches!(
+                    item.id,
+                    PAUSE_TRANSPARENCY | SOLID_MAXIMIZED | CONNECTOR | STARTUP | AUTO_UPDATE
+                ) {
+                    check(item.checked)
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(popup, flags, item.id, PCWSTR(label.as_ptr()))?;
             }
-            AppendMenuW(popup, MF_STRING, ABOUT, w!("&About / license"))?;
-            AppendMenuW(popup, MF_STRING, SUPPORT, w!("&Buy me a coffee"))?;
-            AppendMenuW(popup, MF_STRING, EXIT, w!("E&xit"))?;
             let _ = SetForegroundWindow(hwnd);
             // TPM_RETURNCMD returns the clicked ID directly without dispatching spoofable WM_COMMAND messages.
             let selected = TrackPopupMenu(
@@ -1393,6 +1462,53 @@ fn cleanup_stale_bridges() {
     }
 }
 
+type IpcCommandQueue = Arc<Mutex<VecDeque<(usize, mpsc::SyncSender<menu_ipc::IpcExecResult>)>>>;
+
+fn start_menu_ipc_server(hwnd: HWND, queue: IpcCommandQueue) -> Option<menu_ipc::MenuPipeServer> {
+    let ipc_hwnd = hwnd.0 as usize;
+    menu_ipc::MenuPipeServer::start(
+        menu_ipc::MENU_PIPE_NAME,
+        Arc::new(move |req| match req {
+            menu_ipc::IpcRequest::List => match build_menu_items() {
+                Ok(items) => menu_ipc::format_menu_response(&items),
+                Err(err) => menu_ipc::IpcExecResult::Err(err.to_string()).encode(),
+            },
+            menu_ipc::IpcRequest::Exec(id) => {
+                if !is_valid_menu_command(id) {
+                    return menu_ipc::IpcExecResult::Err("Unknown command".into()).encode();
+                }
+                let (tx, rx) = mpsc::sync_channel(1);
+                {
+                    let mut pending = queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if pending.len() >= 16 {
+                        return menu_ipc::IpcExecResult::Err("Busy".into()).encode();
+                    }
+                    pending.push_back((id, tx));
+                }
+                // SAFETY: `ipc_hwnd` stays alive until `MenuPipeServer` is dropped on loop exit.
+                let posted = unsafe {
+                    PostMessageW(
+                        HWND(ipc_hwnd as *mut c_void),
+                        IPC_COMMAND_MESSAGE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+                if posted.is_err() {
+                    return menu_ipc::IpcExecResult::Err("Window unavailable".into()).encode();
+                }
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(res) => res.encode(),
+                    Err(_) => menu_ipc::IpcExecResult::Err("Timed out".into()).encode(),
+                }
+            }
+        }),
+    )
+    .ok()
+}
+
 fn run() -> Result<()> {
     unsafe {
         let security = OwnerSecurityAttributes::current_user()?;
@@ -1490,6 +1606,8 @@ fn run() -> Result<()> {
                     );
                 };
                 sync_hooks(&mut location_hook, &mut cloak_hook, policy);
+                let ipc_queue: IpcCommandQueue = Arc::new(Mutex::new(VecDeque::new()));
+                let menu_pipe = start_menu_ipc_server(hwnd, Arc::clone(&ipc_queue));
                 let mut tray_ready = false;
                 let mut update_checked = false;
                 let mut trimmed_after_startup = false;
@@ -1669,6 +1787,70 @@ fn run() -> Result<()> {
                                 }
                             }
                         }
+                        IPC_COMMAND_MESSAGE => {
+                            let mut pending = Vec::new();
+                            {
+                                let mut queue = ipc_queue
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                pending.extend(queue.drain(..));
+                            }
+                            for (selected, reply) in pending {
+                                if !is_valid_menu_command(selected) {
+                                    let _ = reply.send(menu_ipc::IpcExecResult::Err(
+                                        "Unknown command".into(),
+                                    ));
+                                    continue;
+                                }
+                                if selected == EXIT {
+                                    let _ = reply.send(menu_ipc::IpcExecResult::Quit);
+                                    PostQuitMessage(0);
+                                    break;
+                                }
+                                if selected == ABOUT {
+                                    // Acknowledge before blocking on the modal About dialog.
+                                    let _ = reply.send(menu_ipc::IpcExecResult::Ok);
+                                    let _ = command(hwnd, ABOUT);
+                                    continue;
+                                }
+                                match command(hwnd, selected) {
+                                    Ok(true) => {
+                                        let _ = reply.send(menu_ipc::IpcExecResult::Quit);
+                                        PostQuitMessage(0);
+                                        break;
+                                    }
+                                    Ok(false) => {
+                                        if matches!(
+                                            selected,
+                                            CONNECTOR | SOLID_MAXIMIZED | PAUSE_TRANSPARENCY
+                                        ) {
+                                            policy.connector_enabled =
+                                                settings_flag(CONNECTOR_VALUE, true)
+                                                    .unwrap_or(policy.connector_enabled);
+                                            policy.solid_maximized =
+                                                settings_flag(SOLID_MAXIMIZED_VALUE, false)
+                                                    .unwrap_or(policy.solid_maximized);
+                                            policy.pause_transparency =
+                                                settings_flag(PAUSE_VALUE, false)
+                                                    .unwrap_or(policy.pause_transparency);
+                                            sync_hooks(&mut location_hook, &mut cloak_hook, policy);
+                                            update_dynamic_taskbar(
+                                                hwnd,
+                                                service.as_mut(),
+                                                &mut connector,
+                                                policy,
+                                            );
+                                        }
+                                        let _ = reply.send(menu_ipc::IpcExecResult::Ok);
+                                    }
+                                    Err(error) => {
+                                        let _ = reply
+                                            .send(menu_ipc::IpcExecResult::Err(error.to_string()));
+                                        show_error(&error);
+                                    }
+                                }
+                            }
+                        }
                         UPDATE_MESSAGE => {
                             let manual = msg.wParam.0 != 0;
                             match msg.lParam.0 {
@@ -1727,6 +1909,7 @@ fn run() -> Result<()> {
                         }
                     }
                 }
+                drop(menu_pipe);
                 Ok(())
             })();
             MAIN_HWND.store(0, Ordering::Release);
@@ -2234,5 +2417,22 @@ mod tests {
             taskbar_timer_interval(true, false, connector::ConnectorState::Active),
             Some(CONNECTOR_FAST_MS)
         );
+    }
+
+    #[test]
+    fn menu_spec_uses_valid_unique_command_ids() {
+        let items = build_menu_items().unwrap();
+        assert!(items.len() >= 8);
+        let mut seen = Vec::new();
+        for item in &items {
+            assert!(is_valid_menu_command(item.id), "invalid id {}", item.id);
+            assert!(!seen.contains(&item.id), "duplicate id {}", item.id);
+            seen.push(item.id);
+        }
+        assert!(!is_valid_menu_command(0));
+        assert!(!is_valid_menu_command(999));
+        let wire = menu_ipc::format_menu_response(&items);
+        assert!(wire.starts_with("v1\n"));
+        assert!(!wire.contains('&'));
     }
 }
