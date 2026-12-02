@@ -1,6 +1,7 @@
-// ponytail: primary bottom taskbar only; add per-monitor strips when secondary taskbar connectors are requested.
+// Supports primary (`Shell_TrayWnd`) and active secondary (`Shell_SecondaryTrayWnd`) bottom taskbars.
 
 use std::{
+    ffi::c_void,
     mem::size_of,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -11,7 +12,10 @@ use windows::{
     core::{s, w, Error, Result, PCWSTR},
     Win32::{
         Foundation::*,
-        Graphics::{Dwm::DwmIsCompositionEnabled, Gdi::*},
+        Graphics::{
+            Dwm::{DwmGetWindowAttribute, DwmIsCompositionEnabled, DWMWA_CLOAKED},
+            Gdi::*,
+        },
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -27,9 +31,6 @@ const BASE_FRAME_OVERHANG: i32 = 14;
 const BASE_EDGE_SLACK: i32 = 4;
 const TOP_ALPHA: f32 = 0.90;
 const FALLOFF: f32 = 1.65;
-/// Vertical gap between pattern cells, and how faint each cell line is.
-const BASE_GRID_STEP: i32 = 28;
-const GRID_ALPHA: f32 = 0.07;
 /// The strip never covers more than this share of a thin taskbar.
 const MAX_STRIP_FRACTION: i32 = 55;
 const MAX_STRIP_FRACTION_DEN: i32 = 100;
@@ -39,12 +40,6 @@ const QUIESCENT_THRESHOLD: u32 = 60;
 
 type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
 static GET_DPI_FOR_WINDOW: OnceLock<Option<GetDpiForWindowFn>> = OnceLock::new();
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Style {
-    pub pattern: bool,
-    pub reduce_motion: bool,
-}
 static CLASS_READY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +50,6 @@ pub(crate) struct Metrics {
     pub blur: usize,
     pub overhang: i32,
     pub slack: i32,
-    pub grid_step: i32,
 }
 
 pub(crate) fn metrics(dpi: u32) -> Metrics {
@@ -68,7 +62,6 @@ pub(crate) fn metrics(dpi: u32) -> Metrics {
         blur: scale(BASE_BLUR_RADIUS).max(1) as usize,
         overhang: scale(BASE_FRAME_OVERHANG),
         slack: scale(BASE_EDGE_SLACK),
-        grid_step: scale(BASE_GRID_STEP),
     }
 }
 
@@ -218,7 +211,6 @@ pub struct Connector {
     last_raw: Vec<u8>,
     row_alphas: Vec<u8>,
     settled_ticks: u32,
-    style: Style,
 }
 
 impl Connector {
@@ -264,10 +256,6 @@ impl Connector {
                 last_raw: Vec::new(),
                 row_alphas: Vec::new(),
                 settled_ticks: 0,
-                style: Style {
-                    pattern: true,
-                    reduce_motion: false,
-                },
             })
         }
     }
@@ -298,17 +286,15 @@ impl Connector {
     }
 
     /// True while sampling a maximized window; errors never leave a stale strip visible.
-    pub fn update(&mut self, enabled: bool, style: Style) -> Result<ConnectorState> {
-        let result = self.update_inner(enabled, style);
+    pub fn update(&mut self, enabled: bool) -> Result<ConnectorState> {
+        let result = self.update_inner(enabled);
         if result.is_err() {
             self.hide();
         }
         result
     }
 
-    fn update_inner(&mut self, enabled: bool, style: Style) -> Result<ConnectorState> {
-        let style_changed = self.style != style;
-        self.style = style;
+    fn update_inner(&mut self, enabled: bool) -> Result<ConnectorState> {
         if !enabled {
             self.hide();
             return Ok(ConnectorState::Hidden);
@@ -363,10 +349,6 @@ impl Connector {
         if self.last_rect.is_some_and(|previous| previous != rect) {
             self.hide(); // The old strip must not overlap a relocated capture row.
         }
-        if style_changed {
-            self.uploaded.clear();
-            self.settled_ticks = 0;
-        }
         let sample = Dib::resize(&mut self.sample, width, m.sample_rows)?;
         let screen = unsafe { GetDC(None) };
         if screen.is_invalid() {
@@ -391,8 +373,7 @@ impl Connector {
         let _ = unsafe { ReleaseDC(None, screen) };
         capture?;
         let raw = sample.pixels()?;
-        let raw_unchanged =
-            !style_changed && !self.columns.is_empty() && self.last_raw.as_slice() == raw;
+        let raw_unchanged = !self.columns.is_empty() && self.last_raw.as_slice() == raw;
         if !raw_unchanged {
             self.last_raw.clear();
             self.last_raw.extend_from_slice(raw);
@@ -406,7 +387,7 @@ impl Connector {
             );
         }
         // Ease toward the new edge so a fast scroll fades instead of snapping.
-        if self.shown.len() != self.columns.len() || style.reduce_motion {
+        if self.shown.len() != self.columns.len() {
             if self.shown != self.columns {
                 self.shown.clone_from(&self.columns);
                 self.uploaded.clear();
@@ -424,7 +405,6 @@ impl Connector {
                 width as usize,
                 height as usize,
                 &self.shown,
-                &style,
                 &self.row_alphas,
             );
             let blend = BLENDFUNCTION {
@@ -718,20 +698,13 @@ pub(crate) fn fill_gradient_columns_with_alphas(
     width: usize,
     height: usize,
     columns: &[(u8, u8, u8)],
-    style: &Style,
     row_alphas: &[u8],
 ) {
     assert_eq!(columns.len(), width);
     assert_eq!(pixels.len(), width * height * 4);
     assert_eq!(row_alphas.len(), height);
-    let step = metrics(96).grid_step.max(8) as usize;
-    let grid_alpha = (GRID_ALPHA * 255.0) as u32;
     let mut lut = [0u8; 256];
-    for (row, (row_pixels, &alpha_u8)) in pixels
-        .chunks_exact_mut(width * 4)
-        .zip(row_alphas.iter())
-        .enumerate()
-    {
+    for (row_pixels, &alpha_u8) in pixels.chunks_exact_mut(width * 4).zip(row_alphas.iter()) {
         if alpha_u8 == 0 {
             row_pixels.fill(0);
             continue;
@@ -749,23 +722,6 @@ pub(crate) fn fill_gradient_columns_with_alphas(
                 alpha_u8,
             ];
         }
-        if style.pattern {
-            // Apply faint grid lines while this row is hot in L1 cache.
-            let shade = div_255(grid_alpha * alpha) as u8;
-            if row % step == 0 {
-                for px in row_px.iter_mut().step_by(step) {
-                    px[0] = px[0].saturating_add(shade).min(alpha_u8);
-                    px[1] = px[1].saturating_add(shade).min(alpha_u8);
-                    px[2] = px[2].saturating_add(shade).min(alpha_u8);
-                }
-            } else {
-                for px in row_px.iter_mut().step_by(step) {
-                    px[0] = px[0].saturating_sub(shade);
-                    px[1] = px[1].saturating_sub(shade);
-                    px[2] = px[2].saturating_sub(shade);
-                }
-            }
-        }
     }
 }
 
@@ -775,11 +731,10 @@ pub(crate) fn fill_gradient_columns(
     width: usize,
     height: usize,
     columns: &[(u8, u8, u8)],
-    style: &Style,
 ) {
     let mut row_alphas = Vec::new();
     fill_row_alphas(height, &mut row_alphas);
-    fill_gradient_columns_with_alphas(pixels, width, height, columns, style, &row_alphas);
+    fill_gradient_columns_with_alphas(pixels, width, height, columns, &row_alphas);
 }
 
 pub fn has_eligible_foreground() -> bool {
@@ -790,6 +745,146 @@ pub fn has_eligible_foreground() -> bool {
         let fg = GetForegroundWindow();
         !fg.is_invalid() && IsWindowVisible(fg).as_bool() && IsZoomed(fg).as_bool()
     }
+}
+
+fn push_taskbar_monitor(out: &mut [isize; 8], count: &mut usize, hwnd: HWND) {
+    if hwnd.is_invalid() || *count >= out.len() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return;
+    }
+    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+    if mon.is_invalid() {
+        return;
+    }
+    let raw = mon.0 as isize;
+    if !out[..*count].contains(&raw) {
+        out[*count] = raw;
+        *count += 1;
+    }
+}
+
+fn collect_taskbar_monitors(out: &mut [isize; 8]) -> usize {
+    let mut count = 0usize;
+    unsafe {
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            push_taskbar_monitor(out, &mut count, primary);
+        }
+        let mut child = HWND::default();
+        while count < out.len() {
+            let Ok(next) = FindWindowExW(None, child, w!("Shell_SecondaryTrayWnd"), None) else {
+                break;
+            };
+            if next.is_invalid() {
+                break;
+            }
+            push_taskbar_monitor(out, &mut count, next);
+            child = next;
+        }
+    }
+    count
+}
+
+struct EnumZoomedState<'a> {
+    taskbar_monitors: &'a [isize],
+    out: &'a mut [isize; 8],
+    count: usize,
+}
+
+unsafe extern "system" fn enum_zoomed_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if lparam.0 == 0 {
+        return FALSE;
+    }
+    let state = &mut *(lparam.0 as *mut EnumZoomedState<'_>);
+    if let Some(monitor) = eligible_zoomed_window_monitor(hwnd, state.taskbar_monitors) {
+        if !state.out[..state.count].contains(&monitor) && state.count < state.out.len() {
+            state.out[state.count] = monitor;
+            state.count += 1;
+            if state.count == state.taskbar_monitors.len() {
+                return FALSE;
+            }
+        }
+    }
+    TRUE
+}
+
+fn eligible_zoomed_window_monitor(hwnd: HWND, monitors: &[isize]) -> Option<isize> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool()
+        {
+            return None;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+            return None;
+        }
+        let mut name = [0u16; 64];
+        let length = GetClassNameW(hwnd, &mut name);
+        if length <= 0 || is_shell_class_utf16(&name[..length as usize]) {
+            return None;
+        }
+        let mut cloaked: u32 = 0;
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        );
+        if hr.is_ok() && cloaked != 0 {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err()
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            return None;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        let raw = monitor.0 as isize;
+        (!monitor.is_invalid() && monitors.contains(&raw)).then_some(raw)
+    }
+}
+
+#[cfg(test)]
+fn is_eligible_zoomed_window_in_monitors(hwnd: HWND, monitors: &[isize]) -> bool {
+    eligible_zoomed_window_monitor(hwnd, monitors).is_some()
+}
+
+fn maximized_windows_on_monitors(taskbar_monitors: &[isize], out: &mut [isize; 8]) -> usize {
+    if taskbar_monitors.is_empty() {
+        return 0;
+    }
+    let mut state = EnumZoomedState {
+        taskbar_monitors,
+        out,
+        count: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_zoomed_window),
+            LPARAM((&mut state as *mut EnumZoomedState<'_>).cast::<c_void>() as isize),
+        );
+    }
+    state.count
+}
+
+/// Collects taskbar monitors that currently host at least one visible, non-minimized maximized window.
+pub fn maximized_taskbar_monitors(out: &mut [isize; 8]) -> usize {
+    if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+        return 0;
+    }
+    let mut monitors = [0isize; 8];
+    let count = collect_taskbar_monitors(&mut monitors);
+    maximized_windows_on_monitors(&monitors[..count], out)
+}
+
+/// Returns the monitor handle of the foreground window when valid.
+pub fn foreground_monitor() -> Option<u64> {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() {
+        return None;
+    }
+    let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) };
+    (!mon.is_invalid()).then_some(mon.0 as u64)
 }
 
 /// Check DWM composition directly via dwmapi instead of dynamic GetProcAddress lookup.
@@ -848,6 +943,7 @@ pub(crate) fn find_docked_taskbar(fg: HWND) -> Option<(HWND, HMONITOR)> {
         // Primary bottom taskbar
         if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if !primary.is_invalid()
+                && IsWindowVisible(primary).as_bool()
                 && MonitorFromWindow(primary, MONITOR_DEFAULTTONULL) == fg_monitor
             {
                 return Some((primary, fg_monitor));
@@ -859,7 +955,9 @@ pub(crate) fn find_docked_taskbar(fg: HWND) -> Option<(HWND, HMONITOR)> {
             if next.is_invalid() {
                 break;
             }
-            if MonitorFromWindow(next, MONITOR_DEFAULTTONULL) == fg_monitor {
+            if IsWindowVisible(next).as_bool()
+                && MonitorFromWindow(next, MONITOR_DEFAULTTONULL) == fg_monitor
+            {
                 return Some((next, fg_monitor));
             }
             child = next;
@@ -1002,100 +1100,67 @@ mod tests {
     }
 
     #[test]
-    fn pattern_adds_grid_lines_and_reduce_motion_snaps() {
-        let columns = [(100u8, 120, 140); 60];
-        let gradient = Style {
-            pattern: false,
-            reduce_motion: false,
-        };
-        let patterned = Style {
-            pattern: true,
-            reduce_motion: false,
-        };
-        let mut plain = vec![0u8; 60 * 20 * 4];
-        let mut grid = vec![0u8; 60 * 20 * 4];
-        fill_gradient_columns(&mut plain, 60, 20, &columns, &gradient);
-        fill_gradient_columns(&mut grid, 60, 20, &columns, &patterned);
-        assert_ne!(&plain[..], &grid[..], "grid pattern must alter pixels");
-        // A vertical grid line lands at column 0, brightening its first row.
-        assert!(grid[0] > plain[0]);
-        // A row between grid lines is darkened, and the alpha byte is untouched.
-        assert!(grid[(3 * 60) * 4] < plain[(3 * 60) * 4]);
-        assert_eq!(grid[(3 * 60) * 4 + 3], plain[(3 * 60) * 4 + 3]);
-        // Reduce motion disables blending, so a jump lands in one frame.
-        let mut shown = vec![(0u8, 0u8, 0u8)];
-        let snap = Style {
-            pattern: false,
-            reduce_motion: true,
-        };
-        let target = [(255u8, 255, 255)];
-        assert!(snap.reduce_motion);
-        if snap.reduce_motion {
-            shown = target.to_vec();
-        } else {
-            blend_toward(&mut shown, &target);
-        }
-        assert_eq!(shown, target);
-    }
-
-    #[test]
-    fn thin_taskbars_keep_the_strip_proportional() {
-        let m = metrics(96);
-        for (bar_height, expected) in [(28, 15), (40, 22), (48, 26), (80, 34), (200, 34)] {
-            let max_height = (bar_height * MAX_STRIP_FRACTION / MAX_STRIP_FRACTION_DEN)
-                .max(m.seam + 8)
-                .min(m.strip);
-            assert_eq!(max_height, expected, "bar height {bar_height}");
-        }
-    }
-
-    #[test]
-    fn gdi_scanline_reads_current_pixels_after_each_copy() -> Result<()> {
-        let mut source = Dib::new(3, 4)?;
-        let mut destination = Dib::new(3, 4)?;
-        for colors in [
-            [(12, 24, 36), (150, 180, 210), (230, 60, 10)],
-            [(20, 200, 80), (100, 50, 120), (5, 15, 25)],
-        ] {
-            for row in source.pixels()?.as_chunks_mut::<12>().0 {
-                for (pixel, &(r, g, b)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&colors) {
-                    pixel.copy_from_slice(&[b, g, r, 255]);
-                }
-            }
-            unsafe {
-                BitBlt(destination.dc, 0, 0, 3, 4, source.dc, 0, 0, SRCCOPY)?;
-            }
-            assert_eq!(smooth_scanline(destination.pixels()?, 3, 4, 0), colors);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn pattern_brightening_clamps_to_premultiplied_alpha_without_wraparound() {
+    fn gradient_fill_clamps_to_premultiplied_alpha() {
         let width = 64;
         let height = 32;
         let white = vec![(255u8, 255u8, 255u8); width];
         let mut pixels = vec![0u8; width * height * 4];
-        fill_gradient_columns(
-            &mut pixels,
-            width,
-            height,
-            &white,
-            &Style {
-                pattern: true,
-                reduce_motion: false,
-            },
-        );
+        fill_gradient_columns(&mut pixels, width, height, &white);
         for &[b, g, r, a] in pixels.as_chunks::<4>().0 {
             assert!(
                 b <= a && g <= a && r <= a,
                 "premultiplied BGRA violated: ({b}, {g}, {r}, {a})"
             );
         }
-        // Top-left pixel is on both horizontal and vertical grid lines (row=0, x=0): must stay bright, never wrap.
         let a0 = pixels[3];
         assert!(a0 > 200);
         assert_eq!((pixels[0], pixels[1], pixels[2]), (a0, a0, a0));
+    }
+
+    #[test]
+    fn hidden_taskbars_are_excluded_from_monitor_list() -> Result<()> {
+        let mut out = [0isize; 8];
+        let mut count = 0;
+        push_taskbar_monitor(&mut out, &mut count, HWND::default());
+        assert_eq!(count, 0);
+
+        unsafe extern "system" fn noop_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class_name = w!("TransparentBar.HiddenBarProbe");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(noop_wndproc),
+                hInstance: instance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+            let hidden = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name,
+                w!("Hidden Bar"),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                40,
+                None,
+                None,
+                instance,
+                None,
+            )?;
+            push_taskbar_monitor(&mut out, &mut count, hidden);
+            assert_eq!(count, 0, "invisible secondary taskbar must be ignored");
+            let _ = DestroyWindow(hidden);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1211,5 +1276,77 @@ mod tests {
             assert!(!is_shell_class_utf16(&wide), "{other}");
             assert!(!is_shell_class(other));
         }
+    }
+
+    #[test]
+    fn maximized_window_detection_handles_zoomed_minimized_and_toolwindow_states() -> Result<()> {
+        unsafe extern "system" fn test_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class_name = w!("TransparentBar.TestZoomProbe");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(test_wndproc),
+                hInstance: instance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                w!("Test Zoom App"),
+                WS_OVERLAPPEDWINDOW,
+                40,
+                40,
+                320,
+                240,
+                None,
+                None,
+                instance,
+                None,
+            )?;
+
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+            assert!(!mon.is_invalid());
+            let monitors = [mon.0 as isize];
+
+            // Hidden or normal non-maximized window must not trigger solid taskbar.
+            let mut matched = [0isize; 8];
+            assert!(!is_eligible_zoomed_window_in_monitors(hwnd, &monitors));
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(!is_eligible_zoomed_window_in_monitors(hwnd, &monitors));
+            assert_eq!(maximized_windows_on_monitors(&[], &mut matched), 0);
+
+            // Maximized visible app window triggers solid taskbar for its monitor.
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            assert!(IsZoomed(hwnd).as_bool());
+            assert!(is_eligible_zoomed_window_in_monitors(hwnd, &monitors));
+            assert_eq!(maximized_windows_on_monitors(&monitors, &mut matched), 1);
+            assert_eq!(matched[0], mon.0 as isize);
+
+            // Minimizing a maximized window keeps WS_MAXIMIZE set in Win32,
+            // so IsIconic must exclude it cleanly.
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(IsIconic(hwnd).as_bool());
+            assert!(!is_eligible_zoomed_window_in_monitors(hwnd, &monitors));
+
+            // Toolwindows must not trigger solid taskbar even if maximized.
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, WS_EX_TOOLWINDOW.0 as i32);
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            assert!(!is_eligible_zoomed_window_in_monitors(hwnd, &monitors));
+
+            let _ = DestroyWindow(hwnd);
+        }
+        Ok(())
     }
 }

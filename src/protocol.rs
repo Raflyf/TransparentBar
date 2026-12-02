@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use windows::{
     core::{Error, Result, GUID, HRESULT, PCWSTR, PWSTR},
     Win32::{
@@ -22,8 +22,68 @@ use windows::{
 #[allow(dead_code)]
 pub const BRIDGE_FILE: &str = concat!("transparentbar_bridge-", env!("CARGO_PKG_VERSION"), ".dll");
 pub const BRIDGE_CLSID: GUID = GUID::from_u128(0x54cd5c4a_0d6d_4ef0_9c4b_94e2828d2351);
-const STATUS_MAGIC: u32 = 0x54425231;
+const STATUS_MAGIC: u32 = 0x54425232;
 pub const SESSION_TOKEN_HEX_LEN: usize = 32;
+pub const MAX_SOLID_MONITORS: usize = 8;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SolidState {
+    pub solid_all: bool,
+    pub count: u8,
+    pub monitors: [u64; MAX_SOLID_MONITORS],
+}
+
+impl SolidState {
+    #[allow(dead_code)]
+    pub const TRANSPARENT_ALL: Self = Self {
+        solid_all: false,
+        count: 0,
+        monitors: [0; MAX_SOLID_MONITORS],
+    };
+
+    #[allow(dead_code)]
+    pub const SOLID_ALL: Self = Self {
+        solid_all: true,
+        count: 0,
+        monitors: [0; MAX_SOLID_MONITORS],
+    };
+
+    #[allow(dead_code)]
+    pub fn from_monitors(solid_all: bool, monitors: &[isize]) -> Self {
+        if solid_all {
+            return Self::SOLID_ALL;
+        }
+        let mut out = Self::TRANSPARENT_ALL;
+        for &mon in monitors {
+            if mon == 0 {
+                continue;
+            }
+            let raw = mon as u64;
+            let len = usize::from(out.count);
+            if !out.monitors[..len].contains(&raw) {
+                if len >= MAX_SOLID_MONITORS {
+                    break;
+                }
+                out.monitors[len] = raw;
+                out.count += 1;
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn contains_monitor(&self, monitor: u64) -> bool {
+        monitor != 0 && self.monitors[..usize::from(self.count)].contains(&monitor)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn any_solid(&self) -> bool {
+        self.solid_all || self.count > 0
+    }
+}
 
 #[allow(dead_code)]
 pub type InitializeXaml =
@@ -261,6 +321,10 @@ pub struct StartupStatus {
     pub frames: AtomicU32,
     pub fills: AtomicU32,
     pub borders: AtomicU32,
+    pub suspended: AtomicU32,
+    pub policy_seq: AtomicU32,
+    pub monitor_count: AtomicU32,
+    pub solid_monitors: [AtomicU64; MAX_SOLID_MONITORS],
 }
 
 pub struct StatusChannel {
@@ -314,6 +378,12 @@ impl StatusChannel {
             data.frames.store(0, Ordering::Relaxed);
             data.fills.store(0, Ordering::Relaxed);
             data.borders.store(0, Ordering::Relaxed);
+            data.suspended.store(0, Ordering::Relaxed);
+            data.policy_seq.store(0, Ordering::Relaxed);
+            data.monitor_count.store(0, Ordering::Relaxed);
+            for slot in &data.solid_monitors {
+                slot.store(0, Ordering::Relaxed);
+            }
             data.magic.store(STATUS_MAGIC, Ordering::Release);
             Ok(channel)
         }
@@ -379,6 +449,61 @@ impl StatusChannel {
     #[allow(dead_code)]
     pub fn stage(&self, stage: u32) {
         self.data().stage.fetch_max(stage, Ordering::AcqRel);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_policy(&self, state: SolidState) {
+        let data = self.data();
+        let start = data.policy_seq.load(Ordering::Relaxed);
+        data.policy_seq
+            .store(start.wrapping_add(1) | 1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        data.suspended
+            .store(u32::from(state.solid_all), Ordering::Relaxed);
+        let count = usize::from(state.count).min(MAX_SOLID_MONITORS);
+        data.monitor_count.store(count as u32, Ordering::Relaxed);
+        for (i, slot) in data.solid_monitors.iter().enumerate() {
+            let value = if i < count { state.monitors[i] } else { 0 };
+            slot.store(value, Ordering::Relaxed);
+        }
+        data.policy_seq
+            .store(start.wrapping_add(2) & !1, Ordering::Release);
+    }
+
+    #[allow(dead_code)]
+    pub fn policy(&self) -> SolidState {
+        let data = self.data();
+        for _ in 0..16 {
+            let seq1 = data.policy_seq.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let solid_all = data.suspended.load(Ordering::Relaxed) != 0;
+            let count =
+                (data.monitor_count.load(Ordering::Relaxed) as usize).min(MAX_SOLID_MONITORS);
+            let mut monitors = [0u64; MAX_SOLID_MONITORS];
+            for (dst, src) in monitors[..count]
+                .iter_mut()
+                .zip(&data.solid_monitors[..count])
+            {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = data.policy_seq.load(Ordering::Acquire);
+            if seq1 == seq2 {
+                return SolidState {
+                    solid_all,
+                    count: if solid_all { 0 } else { count as u8 },
+                    monitors,
+                };
+            }
+        }
+        if data.suspended.load(Ordering::Acquire) != 0 {
+            SolidState::SOLID_ALL
+        } else {
+            SolidState::TRANSPARENT_ALL
+        }
     }
 
     #[allow(dead_code)]
@@ -479,8 +604,10 @@ mod tests {
         assert_ne!(event_name(token_a, "Ready"), event_name(token_b, "Ready"));
         assert_ne!(event_name(token_a, "Ready"), event_name(token_a, "Stop"));
         assert_ne!(status_name(token_a), status_name(token_b));
-        assert_eq!(std::mem::size_of::<StartupStatus>(), 44);
+        assert_eq!(std::mem::size_of::<StartupStatus>(), 120);
         assert_eq!(std::mem::offset_of!(StartupStatus, error), 24);
+        assert_eq!(std::mem::offset_of!(StartupStatus, suspended), 44);
+        assert_eq!(std::mem::offset_of!(StartupStatus, solid_monitors), 56);
     }
 
     #[test]
@@ -555,5 +682,21 @@ mod tests {
             host_ch.data().error.load(Ordering::Acquire),
             E_ACCESSDENIED.0
         );
+
+        assert_eq!(bridge_ch.policy(), SolidState::TRANSPARENT_ALL);
+        host_ch.set_policy(SolidState::from_monitors(
+            false,
+            &[0x10001, 0x20002, 0x10001],
+        ));
+        let read_back = bridge_ch.policy();
+        assert!(!read_back.solid_all);
+        assert_eq!(read_back.count, 2);
+        assert!(read_back.contains_monitor(0x10001));
+        assert!(read_back.contains_monitor(0x20002));
+        assert!(!read_back.contains_monitor(0x30003));
+        host_ch.set_policy(SolidState::SOLID_ALL);
+        assert_eq!(bridge_ch.policy(), SolidState::SOLID_ALL);
+        host_ch.set_policy(SolidState::TRANSPARENT_ALL);
+        assert_eq!(bridge_ch.policy(), SolidState::TRANSPARENT_ALL);
     }
 }

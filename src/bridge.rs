@@ -80,6 +80,61 @@ struct IUIElement_Vtbl {
     GetOpacity: unsafe extern "system" fn(*mut c_void, *mut f64) -> HRESULT,
     SetOpacity: unsafe extern "system" fn(*mut c_void, f64) -> HRESULT,
 }
+#[repr(transparent)]
+#[derive(Clone)]
+struct IUIElement10(IUnknown);
+unsafe impl windows::core::Interface for IUIElement10 {
+    type Vtable = IUIElement10_Vtbl;
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0xd531c629_ad2c_5f6b_adcf_fb87287d18d7);
+}
+#[repr(C)]
+struct IUIElement10_Vtbl {
+    base: windows::core::IInspectable_Vtbl,
+    actual_offset: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    actual_size: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    GetXamlRoot: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+}
+#[repr(transparent)]
+#[derive(Clone)]
+struct IXamlRoot(IUnknown);
+unsafe impl windows::core::Interface for IXamlRoot {
+    type Vtable = IXamlRoot_Vtbl;
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x34b50756_1696_5b6d_8e9b_c71464ccad5a);
+}
+#[repr(C)]
+struct IXamlRoot_Vtbl {
+    base: windows::core::IInspectable_Vtbl,
+    GetContent: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+}
+#[repr(transparent)]
+#[derive(Clone)]
+struct IDesktopWindowXamlSource(IUnknown);
+unsafe impl windows::core::Interface for IDesktopWindowXamlSource {
+    type Vtable = IDesktopWindowXamlSource_Vtbl;
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0xd585bfe1_00ff_51be_ba1d_a1329956ea0a);
+}
+#[repr(C)]
+struct IDesktopWindowXamlSource_Vtbl {
+    base: windows::core::IInspectable_Vtbl,
+    GetContent: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+}
+#[repr(transparent)]
+#[derive(Clone)]
+struct IDesktopWindowXamlSourceNative(IUnknown);
+unsafe impl windows::core::Interface for IDesktopWindowXamlSourceNative {
+    type Vtable = IDesktopWindowXamlSourceNative_Vtbl;
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x3cbcf1bf_2f76_4e9c_96ab_e84b37972554);
+}
+#[repr(C)]
+struct IDesktopWindowXamlSourceNative_Vtbl {
+    base: windows::core::IUnknown_Vtbl,
+    attach_to_window: unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT,
+    GetWindowHandle: unsafe extern "system" fn(*mut c_void, *mut HWND) -> HRESULT,
+}
 
 use std::{
     cell::RefCell,
@@ -96,7 +151,9 @@ use windows::{
     System::{DispatcherQueue, DispatcherQueueHandler},
     Win32::{
         Foundation::*,
+        Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL},
         System::{Com::*, Ole::*, Threading::*},
+        UI::WindowsAndMessaging::{GetAncestor, GA_ROOT},
     },
     UI::Core::{CoreDispatcher, CoreDispatcherPriority, DispatchedHandler},
 };
@@ -104,6 +161,7 @@ use windows::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ElementRole {
     Other,
+    XamlSource,
     TaskbarFrame,
     BackgroundFill,
     BackgroundStroke,
@@ -122,6 +180,8 @@ fn wide_eq_ascii(wide: &[u16], ascii: &[u8]) -> bool {
 fn classify_element(kind: &[u16], name: &[u16]) -> ElementRole {
     if wide_eq_ascii(kind, b"Taskbar.TaskbarFrame") {
         ElementRole::TaskbarFrame
+    } else if wide_eq_ascii(kind, b"Windows.UI.Xaml.Hosting.DesktopWindowXamlSource") {
+        ElementRole::XamlSource
     } else if wide_eq_ascii(kind, b"Windows.UI.Xaml.Shapes.Rectangle") {
         if wide_eq_ascii(name, b"BackgroundFill") {
             ElementRole::BackgroundFill
@@ -135,15 +195,31 @@ fn classify_element(kind: &[u16], name: &[u16]) -> ElementRole {
     }
 }
 
+#[inline]
+fn should_element_be_solid(policy: protocol::SolidState, frame_monitor: Option<u64>) -> bool {
+    if policy.solid_all {
+        return true;
+    }
+    match frame_monitor {
+        Some(mon) => policy.contains_monitor(mon),
+        None => policy.any_solid(),
+    }
+}
+
 #[derive(Default)]
 struct TreeState {
     epoch: u64,
     owner_registered: bool,
     last_ready: bool,
     last_dirty: bool,
+    applied_policy: Option<protocol::SolidState>,
+    monitors_dirty: bool,
     nodes: HashMap<u64, u64>,
     frames: HashSet<u64>,
-    saved: HashMap<u64, (IUIElement, f64)>,
+    unresolved_frames: HashSet<u64>,
+    frame_monitors: HashMap<u64, u64>,
+    xaml_sources: HashSet<u64>,
+    saved: HashMap<u64, (IUIElement, f64, u64, bool)>,
     targets: HashMap<u64, (u64, bool)>,
     pending: HashMap<u64, bool>,
 }
@@ -241,6 +317,7 @@ struct Session {
     ready: Arc<OwnedHandle>,
     failed: Arc<OwnedHandle>,
     done: Arc<OwnedHandle>,
+    policy: Arc<OwnedHandle>,
     inspect: bool,
     seen: Arc<AtomicBool>,
     status: Arc<protocol::StatusChannel>,
@@ -362,6 +439,260 @@ impl Session {
         let _ = self.log_tx.try_send(entry.into());
     }
 
+    #[inline]
+    fn policy(&self) -> protocol::SolidState {
+        self.status.policy()
+    }
+
+    fn resolve_frame_monitors_current_thread(&self) -> Result<()> {
+        let snapshot = TREE.with(|tree| -> Result<Option<(Vec<u64>, Vec<u64>)>> {
+            let state = tree.try_borrow().map_err(|_| Error::from(E_UNEXPECTED))?;
+            if state.epoch != self.epoch
+                || state.unresolved_frames.is_empty()
+                || state.xaml_sources.is_empty()
+            {
+                return Ok(None);
+            }
+            Ok(Some((
+                state.unresolved_frames.iter().copied().collect(),
+                state.xaml_sources.iter().copied().collect(),
+            )))
+        })?;
+        let Some((frames_to_resolve, sources_to_check)) = snapshot else {
+            return Ok(());
+        };
+
+        let diagnostics = self.diagnostics.resolve()?;
+        let mut source_contents: Vec<(u64, usize, IDesktopWindowXamlSource)> =
+            Vec::with_capacity(sources_to_check.len());
+        for src_handle in sources_to_check {
+            let mut raw = std::ptr::null_mut();
+            if unsafe { diagnostics.GetIInspectableFromHandle(src_handle, &mut raw) }.is_err()
+                || raw.is_null()
+            {
+                continue;
+            }
+            let obj = unsafe { IUnknown::from_raw(raw) };
+            let Ok(source) = obj.cast::<IDesktopWindowXamlSource>() else {
+                continue;
+            };
+            let mut content_raw = std::ptr::null_mut();
+            if unsafe { (source.vtable().GetContent)(source.as_raw(), &mut content_raw) }.is_ok()
+                && !content_raw.is_null()
+            {
+                let content = unsafe { IUnknown::from_raw(content_raw) };
+                if let Ok(canon) = content.cast::<IUnknown>() {
+                    source_contents.push((src_handle, canon.as_raw() as usize, source));
+                }
+            }
+        }
+        if source_contents.is_empty() {
+            return Ok(());
+        }
+
+        let mut matched: Vec<(u64, u64, u64, usize)> = Vec::new();
+        for frame_handle in frames_to_resolve {
+            let mut raw = std::ptr::null_mut();
+            if unsafe { diagnostics.GetIInspectableFromHandle(frame_handle, &mut raw) }.is_err()
+                || raw.is_null()
+            {
+                continue;
+            }
+            let obj = unsafe { IUnknown::from_raw(raw) };
+            let Ok(ui10) = obj.cast::<IUIElement10>() else {
+                continue;
+            };
+            let mut root_raw = std::ptr::null_mut();
+            if unsafe { (ui10.vtable().GetXamlRoot)(ui10.as_raw(), &mut root_raw) }.is_err()
+                || root_raw.is_null()
+            {
+                continue;
+            }
+            let Ok(xaml_root) = unsafe { IUnknown::from_raw(root_raw) }.cast::<IXamlRoot>() else {
+                continue;
+            };
+            let mut root_content_raw = std::ptr::null_mut();
+            if unsafe { (xaml_root.vtable().GetContent)(xaml_root.as_raw(), &mut root_content_raw) }
+                .is_err()
+                || root_content_raw.is_null()
+            {
+                continue;
+            }
+            let Ok(root_canon) = unsafe { IUnknown::from_raw(root_content_raw) }.cast::<IUnknown>()
+            else {
+                continue;
+            };
+            let root_ptr = root_canon.as_raw() as usize;
+            if let Some(&(src_handle, _, ref source)) =
+                source_contents.iter().find(|(_, id, _)| *id == root_ptr)
+            {
+                if let Ok(native) = source.cast::<IDesktopWindowXamlSourceNative>() {
+                    let mut xaml_hwnd = HWND::default();
+                    if unsafe { (native.vtable().GetWindowHandle)(native.as_raw(), &mut xaml_hwnd) }
+                        .is_ok()
+                        && !xaml_hwnd.is_invalid()
+                    {
+                        let top = unsafe { GetAncestor(xaml_hwnd, GA_ROOT) };
+                        let root_hwnd = if top.is_invalid() { xaml_hwnd } else { top };
+                        let mon = unsafe { MonitorFromWindow(root_hwnd, MONITOR_DEFAULTTONULL) };
+                        if !mon.is_invalid() {
+                            matched.push((
+                                frame_handle,
+                                src_handle,
+                                mon.0 as u64,
+                                root_hwnd.0 as usize,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        drop(source_contents);
+
+        if matched.is_empty() {
+            return Ok(());
+        }
+        let logged = TREE.with(|tree| -> Result<Vec<(u64, u64, usize)>> {
+            let mut state = tree
+                .try_borrow_mut()
+                .map_err(|_| Error::from(E_UNEXPECTED))?;
+            if state.epoch != self.epoch {
+                return Ok(Vec::new());
+            }
+            let mut logs = Vec::with_capacity(matched.len());
+            for (frame_handle, src_handle, mon, hwnd_val) in matched {
+                state.unresolved_frames.remove(&frame_handle);
+                state.xaml_sources.remove(&src_handle);
+                if state.frame_monitors.insert(frame_handle, mon) != Some(mon) {
+                    state.monitors_dirty = true;
+                    logs.push((frame_handle, mon, hwnd_val));
+                }
+            }
+            Ok(logs)
+        })?;
+        for (frame_handle, mon, hwnd_val) in logged {
+            self.log(format!(
+                "Bridge.FrameMonitor frame={frame_handle} hwnd=0x{hwnd_val:X} monitor={mon}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn sync_policy_current_thread(&self) -> Result<()> {
+        if self.inspect || !self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        for _ in 0..4 {
+            let desired = self.policy();
+            let updates: Option<Vec<(u64, IUIElement, f64, bool)>> =
+                TREE.with(|tree| -> Result<_> {
+                    let mut state = tree
+                        .try_borrow_mut()
+                        .map_err(|_| Error::from(E_UNEXPECTED))?;
+                    if state.epoch != self.epoch || state.saved.is_empty() {
+                        return Ok(None);
+                    }
+                    if !state.monitors_dirty && state.applied_policy == Some(desired) {
+                        return Ok(None);
+                    }
+                    let mut list = Vec::new();
+                    for (&target, (element, orig_opacity, frame, cur_solid)) in &state.saved {
+                        let frame_mon = state.frame_monitors.get(frame).copied();
+                        let target_solid = should_element_be_solid(desired, frame_mon);
+                        if target_solid != *cur_solid {
+                            let target_opacity = if target_solid { *orig_opacity } else { 0.0 };
+                            list.push((target, element.clone(), target_opacity, target_solid));
+                        }
+                    }
+                    if list.is_empty() {
+                        state.applied_policy = Some(desired);
+                        state.monitors_dirty = false;
+                        return Ok(None);
+                    }
+                    Ok(Some(list))
+                })?;
+            let Some(updates) = updates else {
+                return Ok(());
+            };
+            let mut applied = Vec::with_capacity(updates.len());
+            let mut all_ok = true;
+            for (target, element, target_opacity, target_solid) in &updates {
+                if !self.active.load(Ordering::Acquire) {
+                    drop(updates);
+                    return Ok(());
+                }
+                if unsafe { (element.vtable().SetOpacity)(element.as_raw(), *target_opacity).ok() }
+                    .is_ok()
+                {
+                    applied.push((*target, *target_solid));
+                } else {
+                    all_ok = false;
+                }
+            }
+            drop(updates);
+            if applied.is_empty() && !all_ok {
+                return Ok(());
+            }
+            let need_retry = TREE.with(|tree| -> Result<bool> {
+                let mut state = tree
+                    .try_borrow_mut()
+                    .map_err(|_| Error::from(E_UNEXPECTED))?;
+                if state.epoch == self.epoch {
+                    for (target, target_solid) in applied {
+                        if let Some(entry) = state.saved.get_mut(&target) {
+                            entry.3 = target_solid;
+                        }
+                    }
+                    if all_ok {
+                        state.applied_policy = Some(desired);
+                        state.monitors_dirty = false;
+                    }
+                    Ok(self.policy() != desired)
+                } else {
+                    Ok(false)
+                }
+            })?;
+            if !need_retry {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_policy(&self) -> Result<()> {
+        if self.inspect || !self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let owners: Vec<_> = self
+            .owners
+            .lock()
+            .map_err(|_| Error::from(E_UNEXPECTED))?
+            .iter()
+            .filter(|(_, owner)| owner.dirty)
+            .map(|(thread, owner)| (*thread, owner.dispatcher.clone()))
+            .collect();
+        for (thread, dispatcher) in owners {
+            let session = self.clone();
+            let owner = dispatcher.clone();
+            let _ = dispatcher.enqueue(move || {
+                let guarded = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+                    if !session.active.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if unsafe { GetCurrentThreadId() } != thread || !owner.has_thread_access()? {
+                        return Err(Error::from(RPC_E_WRONG_THREAD));
+                    }
+                    session.sync_policy_current_thread()
+                }));
+                match guarded {
+                    Ok(res) => res,
+                    Err(_) => Err(Error::from(E_FAIL)),
+                }
+            });
+        }
+        Ok(())
+    }
+
     fn owner_dispatcher(&self) -> Result<Option<(u32, UiDispatcher)>> {
         let thread = unsafe { GetCurrentThreadId() };
         {
@@ -474,28 +805,29 @@ impl Session {
         }
 
         if mutation != 0 {
-            let removed: Option<(IUIElement, f64)> = TREE.with(|tree| -> Result<_> {
+            let removed: Option<(IUIElement, f64, u64, bool)> = TREE.with(|tree| -> Result<_> {
                 let mut state = tree
                     .try_borrow_mut()
                     .map_err(|_| Error::from(E_UNEXPECTED))?;
                 let saved = state.saved.remove(&handle);
                 state.nodes.remove(&handle);
                 state.frames.remove(&handle);
+                state.unresolved_frames.remove(&handle);
+                state.frame_monitors.remove(&handle);
+                state.xaml_sources.remove(&handle);
                 state.targets.remove(&handle);
                 state.pending.remove(&handle);
                 Ok(saved)
             })?;
-            if let Some((element, opacity)) = removed {
-                let set_res =
-                    unsafe { (element.vtable().SetOpacity)(element.as_raw(), opacity).ok() };
-                if let Err(error) = set_res {
-                    let displaced = TREE.with(|tree| {
-                        tree.try_borrow_mut()
-                            .ok()
-                            .and_then(|mut s| s.saved.insert(handle, (element, opacity)))
-                    });
-                    drop(displaced);
-                    return Err(error);
+            if let Some((element, opacity, _, _)) = removed {
+                if let Err(error) =
+                    unsafe { (element.vtable().SetOpacity)(element.as_raw(), opacity).ok() }
+                {
+                    // Torn-down monitor or display-change trees can reject SetOpacity (`RO_E_CLOSED`).
+                    self.log(format!(
+                        "Bridge.RemoveRestoreSkipped handle={handle} err=0x{:08X}",
+                        error.code().0 as u32
+                    ));
                 }
                 // `element` drops here with zero RefCell borrows held.
                 drop(element);
@@ -507,8 +839,12 @@ impl Session {
                     .map_err(|_| Error::from(E_UNEXPECTED))?;
                 state.nodes.insert(handle, relation.parent);
                 match role {
+                    ElementRole::XamlSource => {
+                        state.xaml_sources.insert(handle);
+                    }
                     ElementRole::TaskbarFrame => {
                         if state.frames.insert(handle) {
+                            state.unresolved_frames.insert(handle);
                             self.status.data().frames.fetch_add(1, Ordering::Relaxed);
                             self.log(format!(
                                 "Bridge.Target handle={handle} parent={} thread={thread} type=Taskbar.TaskbarFrame",
@@ -534,8 +870,11 @@ impl Session {
                 Ok(found)
             })?;
 
+            let _ = self.resolve_frame_monitors_current_thread();
+
             if !candidates.is_empty() {
                 let diagnostics = self.diagnostics.resolve()?;
+                let desired_policy = self.policy();
                 for (target, frame, fill) in candidates {
                     let mut raw = std::ptr::null_mut();
                     unsafe {
@@ -549,6 +888,12 @@ impl Session {
                     let object = unsafe { IUnknown::from_raw(raw) };
                     let element: IUIElement = object.cast()?;
                     let mut opacity = 0.0;
+                    let frame_monitor = TREE.with(|tree| {
+                        tree.try_borrow()
+                            .ok()
+                            .and_then(|s| s.frame_monitors.get(&frame).copied())
+                    });
+                    let solid = should_element_be_solid(desired_policy, frame_monitor);
                     unsafe {
                         (element.vtable().GetOpacity)(element.as_raw(), &mut opacity).ok()?;
                         if !self.inspect {
@@ -565,21 +910,24 @@ impl Session {
                                     if let std::collections::hash_map::Entry::Vacant(slot) =
                                         state.saved.entry(target)
                                     {
-                                        slot.insert((backup, opacity));
+                                        slot.insert((backup, opacity, frame, true));
                                         Ok(None)
                                     } else {
                                         Ok(Some(backup))
                                     }
                                 })?;
                             drop(unused_backup);
-                            (element.vtable().SetOpacity)(element.as_raw(), 0.0).ok()?;
-                            let mut actual = f64::NAN;
-                            (element.vtable().GetOpacity)(element.as_raw(), &mut actual).ok()?;
-                            if actual != 0.0 {
-                                return Err(Error::new(
-                                    E_FAIL,
-                                    "Taskbar opacity readback is not 0.",
-                                ));
+                            if !solid {
+                                (element.vtable().SetOpacity)(element.as_raw(), 0.0).ok()?;
+                                let mut actual = f64::NAN;
+                                (element.vtable().GetOpacity)(element.as_raw(), &mut actual)
+                                    .ok()?;
+                                if actual != 0.0 {
+                                    return Err(Error::new(
+                                        E_FAIL,
+                                        "Taskbar opacity readback is not 0.",
+                                    ));
+                                }
                             }
                         }
                     }
@@ -587,6 +935,11 @@ impl Session {
                         let mut state = tree
                             .try_borrow_mut()
                             .map_err(|_| Error::from(E_UNEXPECTED))?;
+                        if !self.inspect && !solid {
+                            if let Some(entry) = state.saved.get_mut(&target) {
+                                entry.3 = false;
+                            }
+                        }
                         state.targets.insert(target, (frame, fill));
                         state.pending.remove(&target);
                         Ok(())
@@ -625,6 +978,7 @@ impl Session {
         if let Some((has_background, has_saved)) = ready_change {
             self.update_ready(thread, has_background, has_saved)?;
         }
+        self.sync_policy_current_thread()?;
         Ok(())
     }
 
@@ -668,12 +1022,12 @@ impl Session {
                     })?;
                     let mut failed = HashMap::new();
                     let mut failure = None;
-                    for (handle, (element, opacity)) in saved {
+                    for (handle, (element, opacity, frame, solid)) in saved {
                         if let Err(error) =
                             unsafe { (element.vtable().SetOpacity)(element.as_raw(), opacity).ok() }
                         {
                             failure = Some(error);
-                            failed.insert(handle, (element, opacity));
+                            failed.insert(handle, (element, opacity, frame, solid));
                         }
                     }
                     // Extract old TreeState / saved map out of RefCell before dropping any COM objects.
@@ -882,6 +1236,7 @@ impl Site_Impl {
             let failed = open_event("Failed", EVENT_MODIFY_STATE)?;
             let done = open_event("Done", EVENT_MODIFY_STATE)?;
             let stop = open_event("Stop", SYNCHRONIZATION_SYNCHRONIZE)?;
+            let policy = open_event("Policy", SYNCHRONIZATION_SYNCHRONIZE)?;
             let process = Arc::new(OwnedHandle(
                 unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, host)? }.0 as usize,
             ));
@@ -900,6 +1255,7 @@ impl Site_Impl {
                 ready,
                 failed,
                 done,
+                policy,
                 log_tx,
             };
             let callback: ITreeCallback2 = Watcher {
@@ -947,15 +1303,20 @@ impl Site_Impl {
                                     }
                                     protocol::trace("Bridge.Advised");
                                     flush_logs(&log_rx);
-                                    unsafe {
-                                        if WaitForMultipleObjects(
-                                            &[process.raw(), stop.raw()],
-                                            false,
-                                            INFINITE,
-                                        ) == WAIT_FAILED
-                                        {
+                                    const WAIT_POLICY: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 2);
+                                    let handles = [process.raw(), stop.raw(), session.policy.raw()];
+                                    loop {
+                                        let wait = unsafe {
+                                            WaitForMultipleObjects(&handles, false, INFINITE)
+                                        };
+                                        if wait == WAIT_FAILED {
                                             return Err(Error::from_win32());
                                         }
+                                        if wait == WAIT_POLICY {
+                                            let _ = session.apply_policy();
+                                            continue;
+                                        }
+                                        break;
                                     }
                                     Ok(())
                                 })();
@@ -1181,6 +1542,16 @@ mod tests {
         );
         assert_eq!(std::mem::offset_of!(IUIElement_Vtbl, GetOpacity), 9 * 8);
         assert_eq!(std::mem::offset_of!(IUIElement_Vtbl, SetOpacity), 10 * 8);
+        assert_eq!(std::mem::offset_of!(IUIElement10_Vtbl, GetXamlRoot), 8 * 8);
+        assert_eq!(std::mem::offset_of!(IXamlRoot_Vtbl, GetContent), 6 * 8);
+        assert_eq!(
+            std::mem::offset_of!(IDesktopWindowXamlSource_Vtbl, GetContent),
+            6 * 8
+        );
+        assert_eq!(
+            std::mem::offset_of!(IDesktopWindowXamlSourceNative_Vtbl, GetWindowHandle),
+            4 * 8
+        );
     }
 
     #[test]
@@ -1209,6 +1580,13 @@ mod tests {
         assert_eq!(
             classify_element(&to_u16("Taskbar.TaskbarFrame"), &[]),
             ElementRole::TaskbarFrame
+        );
+        assert_eq!(
+            classify_element(
+                &to_u16("Windows.UI.Xaml.Hosting.DesktopWindowXamlSource"),
+                &[]
+            ),
+            ElementRole::XamlSource
         );
         assert_eq!(
             classify_element(
@@ -1254,5 +1632,21 @@ mod tests {
         assert!(!tree.pending.contains_key(&201));
         assert!(!tree.pending.contains_key(&11));
         assert!(tree.pending.contains_key(&51));
+    }
+
+    #[test]
+    fn should_element_be_solid_is_per_monitor_with_global_fallback() {
+        let mon2_only = protocol::SolidState::from_monitors(false, &[0x20002]);
+        assert!(!should_element_be_solid(mon2_only, Some(0x10001)));
+        assert!(should_element_be_solid(mon2_only, Some(0x20002)));
+        assert!(should_element_be_solid(mon2_only, None));
+        assert!(!should_element_be_solid(
+            protocol::SolidState::TRANSPARENT_ALL,
+            None
+        ));
+        assert!(should_element_be_solid(
+            protocol::SolidState::SOLID_ALL,
+            Some(0x10001)
+        ));
     }
 }

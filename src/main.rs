@@ -11,6 +11,7 @@ use windows::{
     core::{s, w, Error, Result, PCSTR, PCWSTR, PWSTR},
     Win32::{
         Foundation::*,
+        Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL},
         Security::{
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
             EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
@@ -40,13 +41,12 @@ use windows::{
 
 const NAME: PCWSTR = w!("TransparentBar");
 const SUPPORT_URL: PCWSTR = w!("https://yapp.ink/raflyf");
-const SAWERIA_URL: PCWSTR = w!("https://saweria.co/BuyMatcha");
 const WINDOW_CLASS: PCWSTR = w!("TransparentBar.Window");
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const SETTINGS_KEY: PCWSTR = w!(r"Software\TransparentBar");
 const CONNECTOR_VALUE: PCWSTR = w!("TaskbarConnector");
-const PATTERN_VALUE: PCWSTR = w!("TaskbarPattern");
-const REDUCE_MOTION_VALUE: PCWSTR = w!("ReduceMotion");
+const SOLID_MAXIMIZED_VALUE: PCWSTR = w!("SolidOnMaximize");
+const PAUSE_VALUE: PCWSTR = w!("PauseTransparency");
 const AUTO_UPDATE_VALUE: PCWSTR = w!("CheckUpdatesAtStartup");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const MENU_MESSAGE: u32 = WM_APP + 4;
@@ -61,11 +61,10 @@ const ABOUT: usize = 2;
 const EXIT: usize = 3;
 const CONNECTOR: usize = 4;
 const UPDATE: usize = 5;
-const PATTERN: usize = 6;
-const REDUCE_MOTION: usize = 7;
 const SUPPORT: usize = 8;
-const SAWERIA: usize = 9;
 const AUTO_UPDATE: usize = 10;
+const SOLID_MAXIMIZED: usize = 11;
+const PAUSE_TRANSPARENCY: usize = 12;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const REFRESH_TIMER_ID: usize = 1;
 const CONNECTOR_TIMER_ID: usize = 2;
@@ -74,8 +73,11 @@ const RECONNECT_COOLDOWN: Duration = Duration::from_secs(3);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 static CONNECTOR_ENABLED: AtomicBool = AtomicBool::new(false);
+static SOLID_MAXIMIZED_ENABLED: AtomicBool = AtomicBool::new(false);
+static SOLID_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONNECTOR_VISIBLE: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
+static SETTINGS_DIRTY: AtomicBool = AtomicBool::new(false);
 static NEEDS_LEGACY_REFRESH: AtomicBool = AtomicBool::new(true);
 static CONNECTOR_TIMER_MS: AtomicU32 = AtomicU32::new(0);
 
@@ -85,7 +87,7 @@ mod protocol;
 mod updater;
 use protocol::{
     event_name, format_init_data, generate_session_token, InitializeXaml, OwnerSecurityAttributes,
-    StatusChannel, BRIDGE_CLSID, BRIDGE_FILE,
+    SolidState, StatusChannel, BRIDGE_CLSID, BRIDGE_FILE, MAX_SOLID_MONITORS,
 };
 static RESTART: AtomicBool = AtomicBool::new(false);
 
@@ -458,10 +460,11 @@ struct XamlSession {
     failed: HANDLE,
     stop: HANDLE,
     done: HANDLE,
+    policy: HANDLE,
     status: StatusChannel,
 }
 impl XamlSession {
-    fn connect(generation: u32) -> Result<Self> {
+    fn connect(generation: u32, initial_policy: SolidState) -> Result<Self> {
         unsafe {
             let hwnd = FindWindowW(w!("Shell_TrayWnd"), None)?;
             let mut shell = 0;
@@ -475,21 +478,30 @@ impl XamlSession {
             let inspect = std::env::args().any(|arg| arg == "--diagnose");
             let token = generate_session_token()?;
             let security = OwnerSecurityAttributes::current_user()?;
-            let create = |kind: &str| -> Result<HANDLE> {
+            let create = |kind: &str, manual: bool| -> Result<HANDLE> {
                 let name = event_name(&token, kind);
-                CreateEventW(Some(security.as_ptr()), true, false, PCWSTR(name.as_ptr()))
+                CreateEventW(
+                    Some(security.as_ptr()),
+                    manual,
+                    false,
+                    PCWSTR(name.as_ptr()),
+                )
             };
             let mut session = Self {
                 ready: HANDLE::default(),
                 failed: HANDLE::default(),
                 stop: HANDLE::default(),
                 done: HANDLE::default(),
+                policy: HANDLE::default(),
                 status: StatusChannel::create(host, shell, generation, inspect, &token)?,
             };
-            session.ready = create("Ready")?;
-            session.failed = create("Failed")?;
-            session.stop = create("Stop")?;
-            session.done = create("Done")?;
+            session.status.set_policy(initial_policy);
+            session.ready = create("Ready", true)?;
+            session.failed = create("Failed", true)?;
+            session.stop = create("Stop", true)?;
+            session.done = create("Done", true)?;
+            // Auto-reset wake signal so host state changes wake Explorer's watcher without race.
+            session.policy = create("Policy", false)?;
 
             let (bridge_path, _bridge_lock) = verify_bridge_dll()?;
             let module = LoadLibraryExW(
@@ -555,6 +567,13 @@ impl XamlSession {
             Ok(WaitForSingleObject(self.ready, 0) == WAIT_OBJECT_0)
         }
     }
+    fn set_policy(&self, policy: SolidState) -> Result<()> {
+        if self.status.policy() == policy {
+            return Ok(());
+        }
+        self.status.set_policy(policy);
+        unsafe { SetEvent(self.policy) }
+    }
     fn restore(&self) -> Result<()> {
         unsafe {
             SetEvent(self.stop)?;
@@ -574,7 +593,7 @@ impl Drop for XamlSession {
             if !self.stop.is_invalid() {
                 let _ = SetEvent(self.stop);
             }
-            for handle in [self.ready, self.failed, self.stop, self.done] {
+            for handle in [self.ready, self.failed, self.stop, self.done, self.policy] {
                 if !handle.is_invalid() {
                     let _ = CloseHandle(handle);
                 }
@@ -586,9 +605,10 @@ impl Drop for XamlSession {
 struct TaskbarService {
     xaml: Option<XamlSession>,
     saved: Vec<(HWND, AccentPolicy)>,
+    policy: SolidState,
 }
 impl TaskbarService {
-    fn connect(generation: u32) -> Result<Self> {
+    fn connect(generation: u32, initial_policy: SolidState) -> Result<Self> {
         let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None)? };
         let xaml = unsafe {
             FindWindowExW(
@@ -601,18 +621,23 @@ impl TaskbarService {
         };
         Ok(Self {
             xaml: if xaml {
-                Some(XamlSession::connect(generation)?)
+                Some(XamlSession::connect(generation, initial_policy)?)
             } else {
                 None
             },
             saved: Vec::new(),
+            policy: initial_policy,
         })
     }
     fn apply(&mut self) -> Result<bool> {
         if let Some(session) = &self.xaml {
             return session.ready();
         }
+        self.apply_legacy()
+    }
+    fn apply_legacy(&mut self) -> Result<bool> {
         unsafe {
+            self.saved.retain(|(saved, _)| IsWindow(*saved).as_bool());
             let user32 = GetModuleHandleW(w!("user32.dll"))?;
             let address = GetProcAddress(user32, s!("SetWindowCompositionAttribute"))
                 .ok_or_else(Error::from_win32)?;
@@ -623,40 +648,71 @@ impl TaskbarService {
             for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
                 let mut previous = HWND::default();
                 while let Ok(hwnd) = FindWindowExW(None, previous, class, None) {
-                    if !self.saved.iter().any(|(saved, _)| *saved == hwnd) {
-                        let mut original = AccentPolicy::default();
-                        if let Some(get) = get {
-                            let mut data = CompositionData {
-                                attribute: 19,
-                                data: (&mut original as *mut AccentPolicy).cast(),
-                                size: std::mem::size_of::<AccentPolicy>(),
-                            };
-                            let _ = get(hwnd, &mut data);
+                    if IsWindowVisible(hwnd).as_bool() {
+                        let existing_original = self
+                            .saved
+                            .iter()
+                            .find(|(saved, _)| *saved == hwnd)
+                            .map(|(_, original)| *original);
+                        let original = if let Some(original) = existing_original {
+                            original
+                        } else {
+                            let mut original = AccentPolicy::default();
+                            if let Some(get) = get {
+                                let mut data = CompositionData {
+                                    attribute: 19,
+                                    data: (&mut original as *mut AccentPolicy).cast(),
+                                    size: std::mem::size_of::<AccentPolicy>(),
+                                };
+                                let _ = get(hwnd, &mut data);
+                            }
+                            self.saved.push((hwnd, original));
+                            original
+                        };
+                        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+                        let make_solid = self.policy.solid_all
+                            || (!mon.is_invalid() && self.policy.contains_monitor(mon.0 as u64));
+                        let mut desired = if make_solid {
+                            original
+                        } else {
+                            AccentPolicy {
+                                state: 2,
+                                flags: 0,
+                                color: 0,
+                                animation: 0,
+                            }
+                        };
+                        let mut data = CompositionData {
+                            attribute: 19,
+                            data: (&mut desired as *mut AccentPolicy).cast(),
+                            size: std::mem::size_of::<AccentPolicy>(),
+                        };
+                        if !set(hwnd, &mut data).as_bool() {
+                            return Err(Error::new(
+                                E_FAIL,
+                                if make_solid {
+                                    "Windows rejected legacy taskbar restoration."
+                                } else {
+                                    "Windows rejected legacy taskbar transparency."
+                                },
+                            ));
                         }
-                        self.saved.push((hwnd, original));
-                    }
-                    let mut clear = AccentPolicy {
-                        state: 2,
-                        flags: 0,
-                        color: 0,
-                        animation: 0,
-                    };
-                    let mut data = CompositionData {
-                        attribute: 19,
-                        data: (&mut clear as *mut AccentPolicy).cast(),
-                        size: std::mem::size_of::<AccentPolicy>(),
-                    };
-                    if !set(hwnd, &mut data).as_bool() {
-                        return Err(Error::new(
-                            E_FAIL,
-                            "Windows rejected legacy taskbar transparency.",
-                        ));
                     }
                     previous = hwnd;
                 }
             }
         }
         Ok(true)
+    }
+    fn set_policy(&mut self, policy: SolidState) -> Result<()> {
+        if self.policy == policy {
+            return Ok(());
+        }
+        self.policy = policy;
+        if let Some(session) = &self.xaml {
+            return session.set_policy(policy);
+        }
+        self.apply_legacy().map(|_| ())
     }
     fn restore(&self) -> Result<()> {
         if let Some(session) = &self.xaml {
@@ -902,49 +958,31 @@ fn menu(hwnd: HWND, point: POINT) -> Result<usize> {
     apply_menu_theme();
     let enabled = startup_enabled()?;
     let connector = settings_flag(CONNECTOR_VALUE, true)?;
-    let pattern = settings_flag(PATTERN_VALUE, true)?;
-    let reduce_motion = settings_flag(REDUCE_MOTION_VALUE, false)?;
+    let solid_maximized = settings_flag(SOLID_MAXIMIZED_VALUE, false)?;
+    let pause_transparency = settings_flag(PAUSE_VALUE, false)?;
     let auto_update = settings_flag(AUTO_UPDATE_VALUE, true)?;
     unsafe {
         let popup = CreatePopupMenu()?;
         let result = (|| {
+            let check = |on| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
             AppendMenuW(
                 popup,
-                MF_STRING | if connector { MF_CHECKED } else { MF_UNCHECKED },
-                CONNECTOR,
-                w!("&Taskbar connector"),
+                check(pause_transparency),
+                PAUSE_TRANSPARENCY,
+                w!("Paus&e transparency"),
             )?;
             AppendMenuW(
                 popup,
-                MF_STRING | if enabled { MF_CHECKED } else { MF_UNCHECKED },
-                STARTUP,
-                w!("Run at &sign-in"),
+                check(solid_maximized),
+                SOLID_MAXIMIZED,
+                w!("Solid on &maximized window"),
             )?;
+            AppendMenuW(popup, check(connector), CONNECTOR, w!("&Taskbar connector"))?;
+            AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+            AppendMenuW(popup, check(enabled), STARTUP, w!("Run at &sign-in"))?;
             AppendMenuW(
                 popup,
-                MF_STRING | if pattern { MF_CHECKED } else { MF_UNCHECKED },
-                PATTERN,
-                w!("Connector &pattern"),
-            )?;
-            AppendMenuW(
-                popup,
-                MF_STRING
-                    | if reduce_motion {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    },
-                REDUCE_MOTION,
-                w!("&Reduce connector animation"),
-            )?;
-            AppendMenuW(
-                popup,
-                MF_STRING
-                    | if auto_update {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    },
+                check(auto_update),
                 AUTO_UPDATE,
                 w!("Check updates at &launch"),
             )?;
@@ -957,7 +995,6 @@ fn menu(hwnd: HWND, point: POINT) -> Result<usize> {
             }
             AppendMenuW(popup, MF_STRING, ABOUT, w!("&About / license"))?;
             AppendMenuW(popup, MF_STRING, SUPPORT, w!("&Buy me a coffee"))?;
-            AppendMenuW(popup, MF_STRING, SAWERIA, w!("Support via Sa&weria"))?;
             AppendMenuW(popup, MF_STRING, EXIT, w!("E&xit"))?;
             let _ = SetForegroundWindow(hwnd);
             // TPM_RETURNCMD returns the clicked ID directly without dispatching spoofable WM_COMMAND messages.
@@ -1005,13 +1042,6 @@ fn connector_interval(enabled: bool, state: connector::ConnectorState) -> Option
     }
 }
 
-fn connector_style() -> connector::Style {
-    connector::Style {
-        pattern: settings_flag(PATTERN_VALUE, true).unwrap_or(true),
-        reduce_motion: settings_flag(REDUCE_MOTION_VALUE, false).unwrap_or(false),
-    }
-}
-
 fn sync_connector_timer(hwnd: HWND, next: Option<u32>, timer_ms: &AtomicU32) -> bool {
     let desired = next.unwrap_or(0);
     if timer_ms.load(Ordering::Relaxed) == desired {
@@ -1033,33 +1063,97 @@ fn sync_connector_timer(hwnd: HWND, next: Option<u32>, timer_ms: &AtomicU32) -> 
     }
 }
 
-fn update_connector(
-    hwnd: HWND,
-    strip: &mut Option<connector::Connector>,
-    enabled: bool,
+fn taskbar_timer_interval(
+    connector_enabled: bool,
+    solid_active: bool,
+    state: connector::ConnectorState,
+) -> Option<u32> {
+    if solid_active {
+        return Some(CONNECTOR_IDLE_MS);
+    }
+    connector_interval(connector_enabled, state)
+}
+
+#[derive(Clone, Copy)]
+struct DynamicPolicy {
+    connector_enabled: bool,
+    solid_maximized: bool,
+    pause_transparency: bool,
     paused: bool,
-    style: connector::Style,
+}
+
+impl DynamicPolicy {
+    fn any_pause(self) -> bool {
+        self.paused || self.pause_transparency
+    }
+}
+
+fn resolve_solid_state(policy: DynamicPolicy) -> SolidState {
+    if policy.pause_transparency {
+        return SolidState::SOLID_ALL;
+    }
+    if policy.solid_maximized && !policy.paused {
+        let mut monitors = [0isize; MAX_SOLID_MONITORS];
+        let count = connector::maximized_taskbar_monitors(&mut monitors);
+        return SolidState::from_monitors(false, &monitors[..count]);
+    }
+    SolidState::TRANSPARENT_ALL
+}
+
+fn update_dynamic_taskbar(
+    hwnd: HWND,
+    service: Option<&mut TaskbarService>,
+    strip: &mut Option<connector::Connector>,
+    policy: DynamicPolicy,
 ) {
     let was_visible = CONNECTOR_VISIBLE.load(Ordering::Relaxed);
-    if paused || !enabled {
+    if policy.any_pause() {
+        if policy.pause_transparency {
+            SOLID_ACTIVE.store(false, Ordering::Relaxed);
+            if let Some(svc) = service {
+                let _ = svc.set_policy(SolidState::SOLID_ALL);
+            }
+        }
         if let Some(s) = strip.as_mut() {
             s.hide();
         }
-        if !enabled {
+        CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
+        let _ = sync_connector_timer(hwnd, None, &CONNECTOR_TIMER_MS);
+        trim_working_set();
+        return;
+    }
+
+    let solid_state = resolve_solid_state(policy);
+    let any_solid = solid_state.any_solid();
+    SOLID_ACTIVE.store(any_solid, Ordering::Relaxed);
+    if let Some(svc) = service {
+        let _ = svc.set_policy(solid_state);
+    }
+
+    let fg_solid = any_solid
+        && connector::foreground_monitor().is_none_or(|mon| solid_state.contains_monitor(mon));
+    let show_connector = policy.connector_enabled && !fg_solid;
+    if !show_connector {
+        if let Some(s) = strip.as_mut() {
+            s.hide();
+        }
+        if !policy.connector_enabled {
             // Release the layered window and GDI/USER resources when connector is turned off.
             drop(strip.take());
         }
         CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
-        let _ = sync_connector_timer(hwnd, None, &CONNECTOR_TIMER_MS);
-        if was_visible || paused {
+        let next = taskbar_timer_interval(false, any_solid, connector::ConnectorState::Hidden);
+        let _ = sync_connector_timer(hwnd, next, &CONNECTOR_TIMER_MS);
+        if was_visible {
             trim_working_set();
         }
         return;
     }
+
     if strip.is_none() {
         if !connector::has_eligible_foreground() {
             CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
-            let next = connector_interval(true, connector::ConnectorState::Hidden);
+            let next = taskbar_timer_interval(true, any_solid, connector::ConnectorState::Hidden);
             let _ = sync_connector_timer(hwnd, next, &CONNECTOR_TIMER_MS);
             return;
         }
@@ -1067,11 +1161,11 @@ fn update_connector(
     }
     let state = strip
         .as_mut()
-        .and_then(|s| s.update(true, style).ok())
+        .and_then(|s| s.update(true).ok())
         .unwrap_or(connector::ConnectorState::Hidden);
     let now_visible = state != connector::ConnectorState::Hidden;
     CONNECTOR_VISIBLE.store(now_visible, Ordering::Relaxed);
-    let next = connector_interval(strip.is_some(), state);
+    let next = taskbar_timer_interval(strip.is_some(), any_solid, state);
     if !sync_connector_timer(hwnd, next, &CONNECTOR_TIMER_MS) {
         if let Some(s) = strip.as_mut() {
             s.hide();
@@ -1118,11 +1212,11 @@ unsafe fn open_url(hwnd: HWND, url: PCWSTR) -> Result<()> {
 fn command(hwnd: HWND, id: usize) -> Result<bool> {
     match id {
         CONNECTOR => set_settings_flag(CONNECTOR_VALUE, !settings_flag(CONNECTOR_VALUE, true)?)?,
-        PATTERN => set_settings_flag(PATTERN_VALUE, !settings_flag(PATTERN_VALUE, true)?)?,
-        REDUCE_MOTION => set_settings_flag(
-            REDUCE_MOTION_VALUE,
-            !settings_flag(REDUCE_MOTION_VALUE, false)?,
+        SOLID_MAXIMIZED => set_settings_flag(
+            SOLID_MAXIMIZED_VALUE,
+            !settings_flag(SOLID_MAXIMIZED_VALUE, false)?,
         )?,
+        PAUSE_TRANSPARENCY => set_settings_flag(PAUSE_VALUE, !settings_flag(PAUSE_VALUE, false)?)?,
         AUTO_UPDATE => {
             set_settings_flag(AUTO_UPDATE_VALUE, !settings_flag(AUTO_UPDATE_VALUE, true)?)?
         }
@@ -1135,17 +1229,15 @@ fn command(hwnd: HWND, id: usize) -> Result<bool> {
             }
         }
         SUPPORT => unsafe { open_url(hwnd, SUPPORT_URL)? },
-        SAWERIA => unsafe { open_url(hwnd, SAWERIA_URL)? },
         ABOUT => unsafe {
             MessageBoxW(
                 None,
-                w!("TransparentBar 0.2.7
+                w!("TransparentBar 0.2.8
 Native Rust, Windows 10 and 11 x64.
 Copyright 2026 Rafly Firmansyah.
 MIT License; may be redistributed under license terms. No warranty.
 Source: github.com/Raflyf/TransparentBar
 Support (optional): https://yapp.ink/raflyf
-Saweria (optional): https://saweria.co/BuyMatcha
 
 Startup settings apply to the current Windows user account only."),
                 NAME,
@@ -1192,6 +1284,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            if message == WM_SETTINGCHANGE {
+                SETTINGS_DIRTY.store(true, Ordering::Release);
+            }
             SetTimer(hwnd, REFRESH_TIMER_ID, 500, None);
             LRESULT(0)
         }
@@ -1220,8 +1315,10 @@ unsafe extern "system" fn foreground_changed(
     if PAUSED.load(Ordering::Relaxed) {
         return;
     }
-    if event == EVENT_OBJECT_LOCATIONCHANGE
-        && (id_object != OBJID_WINDOW.0 || id_child != 0 || target != GetForegroundWindow())
+    if matches!(
+        event,
+        EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED
+    ) && (id_object != OBJID_WINDOW.0 || id_child != 0)
     {
         return;
     }
@@ -1233,13 +1330,15 @@ unsafe extern "system" fn foreground_changed(
     if NEEDS_LEGACY_REFRESH.load(Ordering::Relaxed) {
         SetTimer(hwnd, REFRESH_TIMER_ID, 100, None);
     }
-    if CONNECTOR_ENABLED.load(Ordering::Relaxed) {
-        // Skip waking on normal non-maximized window drags while the strip is already hidden.
+    let connector_on = CONNECTOR_ENABLED.load(Ordering::Relaxed);
+    let solid_on = SOLID_MAXIMIZED_ENABLED.load(Ordering::Relaxed);
+    if connector_on || solid_on {
         let wake = event != EVENT_OBJECT_LOCATIONCHANGE
             || CONNECTOR_VISIBLE.load(Ordering::Relaxed)
+            || SOLID_ACTIVE.load(Ordering::Relaxed)
             || IsZoomed(target).as_bool();
         if wake && CONNECTOR_TIMER_MS.load(Ordering::Relaxed) != CONNECTOR_FAST_MS {
-            // Record the real OS timer period so update_connector relaxes back to idle/settled on the next tick.
+            // Record the real OS timer period so update_dynamic_taskbar relaxes back to idle/settled on the next tick.
             if SetTimer(hwnd, CONNECTOR_TIMER_ID, CONNECTOR_FAST_MS, None) != 0 {
                 CONNECTOR_TIMER_MS.store(CONNECTOR_FAST_MS, Ordering::Relaxed);
             }
@@ -1247,13 +1346,13 @@ unsafe extern "system" fn foreground_changed(
     }
 }
 
-fn sync_location_hook(hook: &mut HWINEVENTHOOK, enabled: bool) {
+fn sync_event_hook(hook: &mut HWINEVENTHOOK, event_min: u32, event_max: u32, enabled: bool) {
     unsafe {
         if enabled {
             if hook.is_invalid() {
                 *hook = SetWinEventHook(
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    EVENT_OBJECT_LOCATIONCHANGE,
+                    event_min,
+                    event_max,
                     None,
                     Some(foreground_changed),
                     0,
@@ -1352,20 +1451,45 @@ fn run() -> Result<()> {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
             let mut location_hook = HWINEVENTHOOK::default();
+            let mut cloak_hook = HWINEVENTHOOK::default();
             let mut service: Option<TaskbarService> = None;
             let mut connector: Option<connector::Connector> = None;
             let session_registered =
                 WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
-            let mut paused = false;
-            PAUSED.store(false, Ordering::Relaxed);
+            let mut policy = DynamicPolicy {
+                connector_enabled: settings_flag(CONNECTOR_VALUE, true)?,
+                solid_maximized: settings_flag(SOLID_MAXIMIZED_VALUE, false)?,
+                pause_transparency: settings_flag(PAUSE_VALUE, false)?,
+                paused: false,
+            };
+            SETTINGS_DIRTY.store(false, Ordering::Relaxed);
+            SOLID_ACTIVE.store(false, Ordering::Relaxed);
             NEEDS_LEGACY_REFRESH.store(true, Ordering::Relaxed);
             CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
             CONNECTOR_TIMER_MS.store(0, Ordering::Relaxed);
             let result = (|| {
-                let mut connector_enabled = settings_flag(CONNECTOR_VALUE, true)?;
-                let mut cached_style = connector_style();
-                CONNECTOR_ENABLED.store(connector_enabled, Ordering::Relaxed);
-                sync_location_hook(&mut location_hook, connector_enabled);
+                let sync_hooks = |loc: &mut HWINEVENTHOOK,
+                                  cloak: &mut HWINEVENTHOOK,
+                                  policy: DynamicPolicy| {
+                    let active = !policy.pause_transparency;
+                    PAUSED.store(policy.any_pause(), Ordering::Relaxed);
+                    CONNECTOR_ENABLED.store(active && policy.connector_enabled, Ordering::Relaxed);
+                    SOLID_MAXIMIZED_ENABLED
+                        .store(active && policy.solid_maximized, Ordering::Relaxed);
+                    sync_event_hook(
+                        loc,
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        active && (policy.connector_enabled || policy.solid_maximized),
+                    );
+                    sync_event_hook(
+                        cloak,
+                        EVENT_OBJECT_CLOAKED,
+                        EVENT_OBJECT_UNCLOAKED,
+                        active && policy.solid_maximized,
+                    );
+                };
+                sync_hooks(&mut location_hook, &mut cloak_hook, policy);
                 let mut tray_ready = false;
                 let mut update_checked = false;
                 let mut trimmed_after_startup = false;
@@ -1386,49 +1510,42 @@ fn run() -> Result<()> {
                     }
                     match msg.message {
                         POWER_PAUSE_MESSAGE => {
-                            paused = true;
-                            PAUSED.store(true, Ordering::Relaxed);
-                            update_connector(
-                                hwnd,
-                                &mut connector,
-                                connector_enabled,
-                                paused,
-                                cached_style,
-                            );
+                            policy.paused = true;
+                            PAUSED.store(policy.any_pause(), Ordering::Relaxed);
+                            update_dynamic_taskbar(hwnd, service.as_mut(), &mut connector, policy);
                         }
                         POWER_RESUME_MESSAGE => {
-                            paused = false;
-                            PAUSED.store(false, Ordering::Relaxed);
-                            update_connector(
-                                hwnd,
-                                &mut connector,
-                                connector_enabled,
-                                paused,
-                                cached_style,
-                            );
-                            schedule(hwnd, 500)?;
+                            policy.paused = false;
+                            PAUSED.store(policy.any_pause(), Ordering::Relaxed);
+                            update_dynamic_taskbar(hwnd, service.as_mut(), &mut connector, policy);
+                            if !policy.any_pause() {
+                                schedule(hwnd, 500)?;
+                            }
                         }
                         WM_TIMER if is_window_timer(hwnd, &msg, CONNECTOR_TIMER_ID) => {
                             if CONNECTOR_TIMER_MS.load(Ordering::Relaxed) != 0 {
-                                update_connector(
+                                update_dynamic_taskbar(
                                     hwnd,
+                                    service.as_mut(),
                                     &mut connector,
-                                    connector_enabled,
-                                    paused,
-                                    cached_style,
+                                    policy,
                                 );
                             }
                         }
                         WM_TIMER if is_window_timer(hwnd, &msg, REFRESH_TIMER_ID) => {
                             // KillTimer leaves queued ticks behind; an already-removed timer is harmless.
                             let _ = KillTimer(hwnd, REFRESH_TIMER_ID);
-                            update_connector(
-                                hwnd,
-                                &mut connector,
-                                connector_enabled,
-                                paused,
-                                cached_style,
-                            );
+                            if SETTINGS_DIRTY.swap(false, Ordering::AcqRel) {
+                                policy.connector_enabled = settings_flag(CONNECTOR_VALUE, true)
+                                    .unwrap_or(policy.connector_enabled);
+                                policy.solid_maximized =
+                                    settings_flag(SOLID_MAXIMIZED_VALUE, false)
+                                        .unwrap_or(policy.solid_maximized);
+                                policy.pause_transparency = settings_flag(PAUSE_VALUE, false)
+                                    .unwrap_or(policy.pause_transparency);
+                                sync_hooks(&mut location_hook, &mut cloak_hook, policy);
+                            }
+                            update_dynamic_taskbar(hwnd, service.as_mut(), &mut connector, policy);
                             if RESTART.swap(false, Ordering::AcqRel) {
                                 service = None;
                                 generation = generation.wrapping_add(1).max(1);
@@ -1470,7 +1587,8 @@ fn run() -> Result<()> {
                                     continue;
                                 }
                                 last_connect = Some(now);
-                                match TaskbarService::connect(generation) {
+                                let initial_policy = resolve_solid_state(policy);
+                                match TaskbarService::connect(generation, initial_policy) {
                                     Ok(connected) => {
                                         service = Some(connected);
                                         schedule(hwnd, 750)?;
@@ -1483,10 +1601,10 @@ fn run() -> Result<()> {
                                     Err(error) => return Err(error),
                                 }
                             }
-                            if let Some(service) = &mut service {
-                                if !service.apply()? {
+                            if let Some(svc) = &mut service {
+                                if !svc.apply()? {
                                     if readiness == 0 {
-                                        let detail = service
+                                        let detail = svc
                                             .xaml
                                             .as_ref()
                                             .map(|session| session.status.describe())
@@ -1498,7 +1616,8 @@ fn run() -> Result<()> {
                                 } else {
                                     // XAML bridge stays active via Explorer callbacks; only legacy Win10 needs foreground refreshes.
                                     NEEDS_LEGACY_REFRESH
-                                        .store(service.xaml.is_none(), Ordering::Relaxed);
+                                        .store(svc.xaml.is_none(), Ordering::Relaxed);
+                                    update_dynamic_taskbar(hwnd, Some(svc), &mut connector, policy);
                                     if !trimmed_after_startup {
                                         trimmed_after_startup = true;
                                         trim_working_set();
@@ -1519,36 +1638,31 @@ fn run() -> Result<()> {
                                 match menu(hwnd, point) {
                                     Ok(selected) => match command(hwnd, selected) {
                                         Ok(true) => PostQuitMessage(0),
-                                        Ok(false) => {
-                                            if selected == CONNECTOR {
-                                                connector_enabled =
+                                        Ok(false) => match selected {
+                                            CONNECTOR | SOLID_MAXIMIZED | PAUSE_TRANSPARENCY => {
+                                                policy.connector_enabled =
                                                     settings_flag(CONNECTOR_VALUE, true)
-                                                        .unwrap_or(false);
-                                                CONNECTOR_ENABLED
-                                                    .store(connector_enabled, Ordering::Relaxed);
-                                                sync_location_hook(
+                                                        .unwrap_or(policy.connector_enabled);
+                                                policy.solid_maximized =
+                                                    settings_flag(SOLID_MAXIMIZED_VALUE, false)
+                                                        .unwrap_or(policy.solid_maximized);
+                                                policy.pause_transparency =
+                                                    settings_flag(PAUSE_VALUE, false)
+                                                        .unwrap_or(policy.pause_transparency);
+                                                sync_hooks(
                                                     &mut location_hook,
-                                                    connector_enabled,
+                                                    &mut cloak_hook,
+                                                    policy,
                                                 );
-                                                update_connector(
+                                                update_dynamic_taskbar(
                                                     hwnd,
+                                                    service.as_mut(),
                                                     &mut connector,
-                                                    connector_enabled,
-                                                    paused,
-                                                    cached_style,
+                                                    policy,
                                                 );
                                             }
-                                            if selected == PATTERN || selected == REDUCE_MOTION {
-                                                cached_style = connector_style();
-                                                update_connector(
-                                                    hwnd,
-                                                    &mut connector,
-                                                    connector_enabled,
-                                                    paused,
-                                                    cached_style,
-                                                );
-                                            }
-                                        }
+                                            _ => (),
+                                        },
                                         Err(error) => show_error(&error),
                                     },
                                     Err(error) => show_error(&error),
@@ -1617,6 +1731,8 @@ fn run() -> Result<()> {
             })();
             MAIN_HWND.store(0, Ordering::Release);
             CONNECTOR_ENABLED.store(false, Ordering::Relaxed);
+            SOLID_MAXIMIZED_ENABLED.store(false, Ordering::Relaxed);
+            SOLID_ACTIVE.store(false, Ordering::Relaxed);
             CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
             CONNECTOR_TIMER_MS.store(0, Ordering::Relaxed);
             let _ = KillTimer(hwnd, CONNECTOR_TIMER_ID);
@@ -1639,7 +1755,7 @@ fn run() -> Result<()> {
                     ..Default::default()
                 },
             );
-            for hook in [foreground_hook, location_hook] {
+            for hook in [foreground_hook, location_hook, cloak_hook] {
                 if !hook.is_invalid() {
                     let _ = UnhookWinEvent(hook);
                 }
@@ -1671,7 +1787,7 @@ fn enable_dpi_awareness() -> bool {
 
 fn diagnose() -> Result<()> {
     protocol::trace("Host.Diagnose start");
-    let session = XamlSession::connect(2)?;
+    let session = XamlSession::connect(2, SolidState::TRANSPARENT_ALL)?;
     let start = Instant::now();
     let mut ready = false;
     unsafe {
@@ -1851,16 +1967,7 @@ mod tests {
         let colors = connector::smooth_scanline(&capture, 3, 2, 0);
         assert_eq!(colors, [(10, 20, 30), (160, 180, 200), (100, 80, 60)]);
         let mut pixels = vec![0; 3 * 4 * 4];
-        connector::fill_gradient_columns(
-            &mut pixels,
-            3,
-            4,
-            &colors,
-            &connector::Style {
-                pattern: false,
-                reduce_motion: false,
-            },
-        );
+        connector::fill_gradient_columns(&mut pixels, 3, 4, &colors);
         assert_ne!(&pixels[0..4], &pixels[4..8]);
         assert_ne!(&pixels[4..8], &pixels[8..12]);
         assert!(pixels[3 * 3 * 4..].iter().all(|&byte| byte == 0));
@@ -1877,27 +1984,23 @@ mod tests {
     #[test]
     fn support_destination_is_https_and_consistent() {
         let url = unsafe { SUPPORT_URL.to_string().unwrap() };
-        let saweria = unsafe { SAWERIA_URL.to_string().unwrap() };
         assert_eq!(url, "https://yapp.ink/raflyf");
-        assert_eq!(saweria, "https://saweria.co/BuyMatcha");
-        assert_eq!(
-            include_str!("../.github/FUNDING.yml").trim(),
-            format!("custom: ['{url}', '{saweria}']")
-        );
+        let funding = include_str!("../.github/FUNDING.yml");
+        assert_eq!(funding.trim(), format!("custom: ['{url}']"));
+        assert!(!funding.to_ascii_lowercase().contains("saweria"));
         let readme = include_str!("../README.md");
         assert!(readme.contains(&format!("[buy me a coffee]({url})")));
-        assert!(readme.contains(&format!("[Saweria]({saweria})")));
+        assert!(!readme.to_ascii_lowercase().contains("saweria"));
         let commands = [
             STARTUP,
             ABOUT,
             EXIT,
             CONNECTOR,
             UPDATE,
-            PATTERN,
-            REDUCE_MOTION,
             SUPPORT,
-            SAWERIA,
             AUTO_UPDATE,
+            SOLID_MAXIMIZED,
+            PAUSE_TRANSPARENCY,
         ];
         for (index, id) in commands.iter().enumerate() {
             assert!(!commands[..index].contains(id), "duplicate menu command ID");
@@ -1906,6 +2009,29 @@ mod tests {
             !command(HWND::default(), 0).unwrap(),
             "cancel must not exit"
         );
+    }
+
+    #[test]
+    fn dynamic_policy_tracks_pause_state() {
+        let base = DynamicPolicy {
+            connector_enabled: true,
+            solid_maximized: true,
+            pause_transparency: false,
+            paused: false,
+        };
+        assert!(!base.any_pause());
+
+        let user_paused = DynamicPolicy {
+            pause_transparency: true,
+            ..base
+        };
+        assert!(user_paused.any_pause());
+
+        let power_paused = DynamicPolicy {
+            paused: true,
+            ..base
+        };
+        assert!(power_paused.any_pause());
     }
 
     #[test]
@@ -1943,16 +2069,7 @@ mod tests {
     #[test]
     fn connector_gradient_fades_and_premultiplies_alpha() {
         let mut pixels = vec![0u8; 4 * 5 * 4];
-        connector::fill_gradient_columns(
-            &mut pixels,
-            4,
-            5,
-            &[(200, 100, 50); 4],
-            &connector::Style {
-                pattern: false,
-                reduce_motion: false,
-            },
-        );
+        connector::fill_gradient_columns(&mut pixels, 4, 5, &[(200, 100, 50); 4]);
         let top_alpha = pixels[3];
         assert!(top_alpha > 150);
         assert_eq!(pixels[0], ((50u32 * u32::from(top_alpha)) / 255) as u8);
@@ -2094,5 +2211,28 @@ mod tests {
         let desired = connector_interval(true, connector::ConnectorState::Hidden).unwrap();
         assert_ne!(tracked.load(Ordering::Relaxed), desired);
         assert_eq!(desired, CONNECTOR_IDLE_MS);
+    }
+
+    #[test]
+    fn taskbar_timer_interval_respects_solid_and_connector_states() {
+        // Active maximized solid state pauses connector sampling to 1000ms fallback check.
+        assert_eq!(
+            taskbar_timer_interval(true, true, connector::ConnectorState::Active),
+            Some(CONNECTOR_IDLE_MS)
+        );
+        assert_eq!(
+            taskbar_timer_interval(false, true, connector::ConnectorState::Hidden),
+            Some(CONNECTOR_IDLE_MS)
+        );
+        // When solid-on-maximize is idle (not active) and connector is off, zero polling timers run.
+        assert_eq!(
+            taskbar_timer_interval(false, false, connector::ConnectorState::Hidden),
+            None
+        );
+        // When solid is not active and connector is enabled, normal connector cadence resumes.
+        assert_eq!(
+            taskbar_timer_interval(true, false, connector::ConnectorState::Active),
+            Some(CONNECTOR_FAST_MS)
+        );
     }
 }

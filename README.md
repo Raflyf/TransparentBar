@@ -13,7 +13,6 @@
   <a href="https://github.com/Raflyf/transparentbar/releases/latest"><img src="https://img.shields.io/github/v/release/Raflyf/transparentbar?color=D9541E" alt="Latest release"></a>
   <a href="https://github.com/Raflyf/transparentbar/blob/main/LICENSE.md"><img src="https://img.shields.io/github/license/Raflyf/transparentbar" alt="MIT license"></a>
   <a href="https://yapp.ink/raflyf"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Yapp-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee"></a>
-  <a href="https://saweria.co/BuyMatcha"><img src="https://img.shields.io/badge/Saweria-BuyMatcha-FAAE2B" alt="Support via Saweria"></a>
 </p>
 
 <p align="center">
@@ -39,6 +38,8 @@ Your wallpaper stays visible behind pinned apps and system controls. This framed
 ## Features
 
 - **Transparent taskbar.** A clear background without blur or color effects.
+- **Solid on maximized window.** Optional mode (off by default) that automatically restores the normal solid Windows taskbar on each monitor that currently has a maximized application window, keeping other monitors transparent and restoring transparency when minimized, unmaximized, or closed. Hides the connector strip on solid monitors.
+- **Pause transparency.** Temporarily return the taskbar to solid Windows appearance and stop connector polling/hooks without exiting.
 - **Maximized-window connector.** An optional soft gradient strip follows the visible bottom edge of a maximized window, preserving different colors across its width and updating as content scrolls. Toggle it on or off from the tray menu. Fullscreen windows hide the strip.
 - **Native Rust.** No webview, browser engine, or bundled UI framework.
 - **Conditional refresh.** Taskbar transparency responds to Windows events. The connector samples a four-pixel-high edge at 16 ms while active, relaxing to 64 ms when settled and 250 ms when static, with cross-faded colors, raw-frame change skipping, and automatic pause during display sleep or session lock. Foreground and location events wake the fast timer so the strip hides promptly when a window closes, restores, or loses focus. While inactive, an enabled connector checks window eligibility once per second without capturing pixels or allocating its overlay window; disabling it stops that timer and releases overlay resources.
@@ -63,8 +64,8 @@ These are displayed values at capture time, not a benchmark or an upper limit. C
 
 | Package | Best for |
 | --- | --- |
-| [Windows installer](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-setup-v0.2.7.msi) | Start Menu integration and a standard uninstall entry |
-| [Portable ZIP](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-windows-x64-v0.2.7.zip) | Running without installation |
+| [Windows installer](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-setup-v0.2.8.msi) | Start Menu integration and a standard uninstall entry |
+| [Portable ZIP](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-windows-x64-v0.2.8.zip) | Running without installation |
 
 **Requires Windows 10 or Windows 11 on an x64 PC.** No administrator access is required for normal use. ARM64 is not supported.
 
@@ -78,15 +79,14 @@ Browse [all releases](https://github.com/Raflyf/transparentbar/releases) for ear
 
 | Tray option | Action |
 | --- | --- |
+| **Pause transparency** | Temporarily restore the solid Windows taskbar and pause connector polling/hooks |
+| **Solid on maximized window** | Automatically return the taskbar to solid Windows appearance on each monitor that has a maximized window |
 | **Taskbar connector** | Toggle the maximized-window gradient connector strip |
-| **Connector pattern** | Toggle the faint grid pattern on the strip |
-| **Reduce connector animation** | Disable the cross-fade so colors snap to the new edge immediately |
 | **Run at sign-in** | Toggle startup at Windows sign-in |
 | **Check updates at launch** | Toggle the automatic startup check against GitHub Releases |
 | **Check for updates** / **Update available** | Check GitHub Releases for a newer version, or open the latest release page when an update is found |
 | **About / license** | View version, license information, and the support URL |
 | **Buy me a coffee** | Open the optional support page in your default browser |
-| **Support via Saweria** | Open the optional Saweria support page in your default browser |
 | **Exit** | Restore the saved appearance and exit |
 
 The tray menu uses English labels, supports keyboard navigation, and adapts to the Windows system dark or light theme. Opening the application again opens the existing instance's menu.
@@ -166,9 +166,9 @@ New features and bug fixes receive a new release version. Bug-fix releases incre
 
 ## Support
 
-If TransparentBar helps you enjoy your desktop, you can [buy me a coffee](https://yapp.ink/raflyf) or send support through [Saweria](https://saweria.co/BuyMatcha). Donations are optional; the app and its features remain free and open source.
+If TransparentBar helps you enjoy your desktop, you can [buy me a coffee](https://yapp.ink/raflyf). Donations are optional; the app and its features remain free and open source.
 
-The repository **Sponsor** button lists both destinations. **Buy me a coffee** and **Support via Saweria** are available in the published app. Support pages open only when selected, and the app does not handle payments.
+The repository **Sponsor** button and tray menu link to **Buy me a coffee**, which opens in your browser only when selected. The app does not handle payments.
 
 ## Code signing policy
 
@@ -185,10 +185,10 @@ Releases published prior to SignPath CI integration (including `v0.2.4`) remain 
 
 TransparentBar does not collect, store, or transmit personal information, telemetry, analytics, screen captures, or user preferences to developer servers or third parties.
 
-- **Local settings and diagnostics:** Tray preferences (`TaskbarConnector`, `TaskbarPattern`, `ReduceMotion`, `CheckUpdatesAtStartup`) are stored locally under `HKCU\Software\TransparentBar`, and optional startup at sign-in writes only to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Startup diagnostics are saved locally to `%LOCALAPPDATA%\TransparentBar\startup.log` and automatically trimmed on launch when oversized.
+- **Local settings and diagnostics:** Tray preferences (`TaskbarConnector`, `SolidOnMaximize`, `PauseTransparency`, `CheckUpdatesAtStartup`) are stored locally under `HKCU\Software\TransparentBar`, and optional startup at sign-in writes only to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Startup diagnostics are saved locally to `%LOCALAPPDATA%\TransparentBar\startup.log` and automatically trimmed on launch when oversized.
 - **Maximized-window connector:** Screen edge samples are processed solely in memory to match the connector gradient and are never saved to disk or transmitted over the network.
 - **Update check:** On startup and when triggered manually from **Check for updates**, TransparentBar sends read-only HTTPS requests (`HEAD https://github.com/Raflyf/TransparentBar/releases/latest` with redirects disabled, falling back to `GET https://api.github.com/repos/Raflyf/TransparentBar/releases/latest`) with `User-Agent: TransparentBar` to compare release tags. No personal identifiers, local paths, or screen data are sent, and release pages open in your browser only when you choose to open them.
-- **External links:** Selecting **Buy me a coffee**, **Support via Saweria**, or repository links opens external websites in your default browser under their own privacy policies.
+- **External links:** Selecting **Buy me a coffee** or repository links opens external websites in your default browser under their own privacy policies.
 
 ## License
 
