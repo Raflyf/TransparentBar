@@ -36,6 +36,7 @@ windows = { version = "=0.58.0", default-features = false, features = [
     "Win32_System_WindowsProgramming",
     "Win32_Networking_WinHttp",
     "Win32_UI_Shell",
+    "Win32_UI_Controls",
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Dwm",

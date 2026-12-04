@@ -58,6 +58,7 @@ const UPDATE_MESSAGE: u32 = WM_APP + 6;
 const POWER_PAUSE_MESSAGE: u32 = WM_APP + 7;
 const POWER_RESUME_MESSAGE: u32 = WM_APP + 8;
 const IPC_COMMAND_MESSAGE: u32 = WM_APP + 9;
+const UPDATE_DOWNLOAD_MESSAGE: u32 = WM_APP + 10;
 const CONNECTOR_FAST_MS: u32 = 16;
 const CONNECTOR_SETTLED_MS: u32 = 64;
 const CONNECTOR_QUIESCENT_MS: u32 = 250;
@@ -987,9 +988,16 @@ fn build_menu_items() -> Result<Vec<menu_ipc::MenuItemSpec>> {
     let solid_maximized = settings_flag(SOLID_MAXIMIZED_VALUE, false)?;
     let pause_transparency = settings_flag(PAUSE_VALUE, false)?;
     let auto_update = settings_flag(AUTO_UPDATE_VALUE, true)?;
-    let update_label = match updater::available_tag() {
-        Some(tag) => format!("&Update available ({tag})"),
-        None => "&Check for updates".to_owned(),
+    let update_label = if updater::is_downloading() {
+        match updater::available_tag() {
+            Some(tag) => format!("&Downloading update ({tag})..."),
+            None => "&Downloading update...".to_owned(),
+        }
+    } else {
+        match updater::available_tag() {
+            Some(tag) => format!("&Update available ({tag})"),
+            None => "&Check for updates".to_owned(),
+        }
     };
     Ok(vec![
         menu_ipc::MenuItemSpec {
@@ -1264,6 +1272,24 @@ unsafe fn open_url(hwnd: HWND, url: PCWSTR) -> Result<()> {
     ShellExecuteExW(&mut request)
 }
 
+fn handle_update_action(hwnd: HWND, tag: &str) {
+    if updater::is_downloading() {
+        updater::show_balloon(
+            hwnd,
+            &format!("Downloading {tag}"),
+            "Update download is already in progress.",
+        );
+        return;
+    }
+    match updater::prompt_update_choice(hwnd, tag) {
+        updater::UpdateChoice::DownloadDirect => {
+            let _ = updater::download_in_background(hwnd, tag.to_owned(), UPDATE_DOWNLOAD_MESSAGE);
+        }
+        updater::UpdateChoice::OpenGitHub => updater::open_release_page(hwnd),
+        updater::UpdateChoice::Cancel => (),
+    }
+}
+
 fn command(hwnd: HWND, id: usize) -> Result<bool> {
     match id {
         CONNECTOR => set_settings_flag(CONNECTOR_VALUE, !settings_flag(CONNECTOR_VALUE, true)?)?,
@@ -1277,8 +1303,8 @@ fn command(hwnd: HWND, id: usize) -> Result<bool> {
         }
         STARTUP => set_startup(!startup_enabled()?)?,
         UPDATE => {
-            if updater::available_tag().is_some() {
-                updater::open_release_page(hwnd);
+            if let Some(tag) = updater::available_tag() {
+                handle_update_action(hwnd, &tag);
             } else {
                 updater::check_in_background(hwnd, true, UPDATE_MESSAGE);
             }
@@ -1786,11 +1812,10 @@ fn run() -> Result<()> {
                         }
                         TRAY_MESSAGE | MENU_MESSAGE => {
                             let notification = (msg.lParam.0 as u32) & 0xffff;
-                            if msg.message == TRAY_MESSAGE
-                                && notification == NIN_BALLOONUSERCLICK
-                                && updater::available_tag().is_some()
-                            {
-                                updater::open_release_page(hwnd);
+                            if msg.message == TRAY_MESSAGE && notification == NIN_BALLOONUSERCLICK {
+                                if let Some(tag) = updater::available_tag() {
+                                    handle_update_action(hwnd, &tag);
+                                }
                             } else if msg.message == MENU_MESSAGE || is_tray_menu(notification) {
                                 let mut point = POINT::default();
                                 GetCursorPos(&mut point)?;
@@ -1850,10 +1875,12 @@ fn run() -> Result<()> {
                                     PostQuitMessage(0);
                                     break;
                                 }
-                                if selected == ABOUT {
-                                    // Acknowledge before blocking on the modal About dialog.
+                                if selected == ABOUT
+                                    || (selected == UPDATE && updater::available_tag().is_some())
+                                {
+                                    // Acknowledge before blocking on a modal About or update-choice dialog.
                                     let _ = reply.send(menu_ipc::IpcExecResult::Ok);
-                                    let _ = command(hwnd, ABOUT);
+                                    let _ = command(hwnd, selected);
                                     continue;
                                 }
                                 match command(hwnd, selected) {
@@ -1902,24 +1929,12 @@ fn run() -> Result<()> {
                                 1 => {
                                     if let Some(tag) = updater::available_tag() {
                                         if manual {
-                                            let text = wide(std::ffi::OsStr::new(&format!(
-                                                "A new release ({tag}) is available on GitHub.\n\nCurrent version: v{}\n\nOpen the release download page now?",
-                                                updater::CURRENT_VERSION
-                                            )));
-                                            if MessageBoxW(
-                                                None,
-                                                PCWSTR(text.as_ptr()),
-                                                NAME,
-                                                MB_YESNO | MB_ICONINFORMATION,
-                                            ) == IDYES
-                                            {
-                                                updater::open_release_page(hwnd);
-                                            }
+                                            handle_update_action(hwnd, &tag);
                                         } else {
                                             updater::show_balloon(
                                                 hwnd,
                                                 &format!("Update available: {tag}"),
-                                                "Click this notification or open the tray menu to download the latest release.",
+                                                "Click this notification or open the tray menu to download directly or view on GitHub.",
                                             );
                                         }
                                     }
@@ -1945,6 +1960,43 @@ fn run() -> Result<()> {
                                     );
                                 }
                                 _ => (),
+                            }
+                            trim_working_set();
+                        }
+                        UPDATE_DOWNLOAD_MESSAGE => {
+                            if let Some(outcome) = updater::take_download_outcome() {
+                                match outcome {
+                                    updater::DownloadOutcome::Ready { tag, path } => {
+                                        if let Err(err) = updater::launch_installer(hwnd, &path) {
+                                            let text = wide(std::ffi::OsStr::new(&format!(
+                                                "Downloaded TransparentBar {tag}, but could not launch the installer.\n\n{err}\n\nOpen the GitHub release page instead?"
+                                            )));
+                                            if MessageBoxW(
+                                                None,
+                                                PCWSTR(text.as_ptr()),
+                                                NAME,
+                                                MB_YESNO | MB_ICONWARNING,
+                                            ) == IDYES
+                                            {
+                                                updater::open_release_page(hwnd);
+                                            }
+                                        }
+                                    }
+                                    updater::DownloadOutcome::Failed { tag, reason } => {
+                                        let text = wide(std::ffi::OsStr::new(&format!(
+                                            "Could not download TransparentBar {tag} directly.\n\n{reason}\n\nOpen the GitHub release page instead?"
+                                        )));
+                                        if MessageBoxW(
+                                            None,
+                                            PCWSTR(text.as_ptr()),
+                                            NAME,
+                                            MB_YESNO | MB_ICONWARNING,
+                                        ) == IDYES
+                                        {
+                                            updater::open_release_page(hwnd);
+                                        }
+                                    }
+                                }
                             }
                             trim_working_set();
                         }

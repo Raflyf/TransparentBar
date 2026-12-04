@@ -44,7 +44,7 @@ Your wallpaper stays visible behind pinned apps and system controls. This framed
 - **Native Rust.** No webview, browser engine, or bundled UI framework.
 - **Conditional refresh.** Taskbar transparency responds to Windows events. The connector samples a four-pixel-high edge at 16 ms while active, relaxing to 64 ms when settled and 250 ms when static, with cross-faded colors, raw-frame change skipping, and automatic pause during display sleep or session lock. Foreground and location events wake the fast timer so the strip hides promptly when a window closes, restores, or loses focus. While inactive, an enabled connector checks window eligibility once per second without capturing pixels or allocating its overlay window; disabling it stops that timer and releases overlay resources.
 - **Optional startup.** Enable or disable launch at sign-in from the tray menu. Off by default.
-- **Release update check.** Checks GitHub Releases for a newer version and notifies you from the system tray, with a manual check option in the tray menu.
+- **Release update check.** Checks GitHub Releases for a newer version and notifies you from the system tray, offering a choice to download and launch the MSI installer directly from the tray or open the GitHub Releases page in your browser.
 - **Installer or portable.** Install for your account, or extract a ZIP and run it.
 - **No accounts or telemetry.** Runs locally with no user accounts or analytics. The app uses the network only to check GitHub Releases for updates; the optional support page opens in your browser only when you choose it.
 
@@ -84,7 +84,7 @@ Browse [all releases](https://github.com/Raflyf/transparentbar/releases) for ear
 | **Taskbar connector** | Toggle the maximized-window gradient connector strip |
 | **Run at sign-in** | Toggle startup at Windows sign-in |
 | **Check updates at launch** | Toggle the automatic startup check against GitHub Releases |
-| **Check for updates** / **Update available** | Check GitHub Releases for a newer version, or open the latest release page when an update is found |
+| **Check for updates** / **Update available** | Check GitHub Releases for a newer version, then choose to download and run the installer directly from the tray or open GitHub in your browser |
 | **About / license** | View version, license information, and the support URL |
 | **Buy me a coffee** | Open the optional support page in your default browser |
 | **Exit** | Restore the saved appearance and exit |
