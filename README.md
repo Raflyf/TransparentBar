@@ -64,8 +64,8 @@ These are displayed values at capture time, not a benchmark or an upper limit. C
 
 | Package | Best for |
 | --- | --- |
-| [Windows installer](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-setup-v0.2.8.msi) | Start Menu integration and a standard uninstall entry |
-| [Portable ZIP](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-windows-x64-v0.2.8.zip) | Running without installation |
+| [Windows installer](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-setup-v0.2.9.msi) | Start Menu integration and a standard uninstall entry |
+| [Portable ZIP](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-windows-x64-v0.2.9.zip) | Running without installation |
 
 **Requires Windows 10 or Windows 11 on an x64 PC.** No administrator access is required for normal use. ARM64 is not supported.
 
@@ -93,9 +93,9 @@ The tray menu uses English labels, supports keyboard navigation, and adapts to t
 
 For portable use, keep the executable and its versioned bridge DLL together. If you move the folder after enabling startup, disable and re-enable startup from the new location.
 
-The connector currently supports the primary and secondary bottom-docked taskbars with auto-hide off. It samples a thin visible screen band above its own overlay, weights four rows toward the visible edge, and smooths nearby columns to reduce text noise. It is a softened approximation of that edge, not a capture of the entire application. Pixels stay in memory and are never saved or uploaded.
-The connector sizes itself from the monitor DPI of the taskbar, caps its height at 55% of a thin taskbar, and bounds its width to 1920 px; the process runs per-monitor DPI aware, so its geometry and screen sampling stay in the same device pixels at any display scaling.
-Unsupported taskbar placements and fullscreen windows hide the connector.
+The connector currently supports the primary and secondary bottom-docked taskbars independently across multi-monitor setups with auto-hide off, sitting directly behind each transparent taskbar so icons stay crisp on top. It samples a thin visible screen band above its own overlay, weights four rows toward the visible edge, and smooths nearby columns to reduce text noise. It is a softened approximation of that edge, not a capture of the entire application. Pixels stay in memory and are never saved or uploaded.
+The connector sizes itself from the monitor DPI of each taskbar, caps its height at 55% of a thin taskbar, and supports monitors up to 8192 px wide; the process runs per-monitor DPI aware, so its geometry and screen sampling stay in the same device pixels at any display scaling.
+Unsupported taskbar placements, Show Desktop, and per-monitor fullscreen windows hide the connector on that monitor.
 
 ## Compatibility
 

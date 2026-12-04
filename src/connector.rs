@@ -1,5 +1,6 @@
-// Supports primary (`Shell_TrayWnd`) and active secondary (`Shell_SecondaryTrayWnd`) bottom taskbars.
+// Supports primary (`Shell_TrayWnd`) and every visible secondary (`Shell_SecondaryTrayWnd`) bottom taskbar.
 
+use crate::protocol::{SolidState, MAX_SOLID_MONITORS};
 use std::{
     ffi::c_void,
     mem::size_of,
@@ -17,7 +18,7 @@ use windows::{
             Gdi::*,
         },
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::WindowsAndMessaging::*,
     },
 };
 
@@ -34,7 +35,8 @@ const FALLOFF: f32 = 1.65;
 /// The strip never covers more than this share of a thin taskbar.
 const MAX_STRIP_FRACTION: i32 = 55;
 const MAX_STRIP_FRACTION_DEN: i32 = 100;
-const MAX_STRIP_WIDTH: i32 = 1920;
+const MAX_STRIP_WIDTH: i32 = 8192;
+const MONITOR_EDGE_TOLERANCE: i32 = 2;
 const SETTLED_THRESHOLD: u32 = 20;
 const QUIESCENT_THRESHOLD: u32 = 60;
 
@@ -198,6 +200,86 @@ pub enum ConnectorState {
     Hidden,
 }
 
+#[inline]
+pub(crate) fn combine_connector_state(a: ConnectorState, b: ConnectorState) -> ConnectorState {
+    let rank = |state: ConnectorState| match state {
+        ConnectorState::Active => 3,
+        ConnectorState::Settled => 2,
+        ConnectorState::Quiescent => 1,
+        ConnectorState::Hidden => 0,
+    };
+    if rank(a) >= rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+pub type TaskbarTopology = [(isize, u64); MAX_SOLID_MONITORS];
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaskbarSlot {
+    pub taskbar: HWND,
+    pub monitor: HMONITOR,
+    pub monitor_raw: u64,
+    pub bar: RECT,
+    pub rc_monitor: RECT,
+    pub metrics: Metrics,
+    pub connector_allowed: bool,
+    pub fullscreen_covered: bool,
+    pub has_maximized: bool,
+    pub connector_window: Option<HWND>,
+}
+
+impl Default for TaskbarSlot {
+    fn default() -> Self {
+        Self {
+            taskbar: HWND::default(),
+            monitor: HMONITOR::default(),
+            monitor_raw: 0,
+            bar: RECT::default(),
+            rc_monitor: RECT::default(),
+            metrics: metrics(96),
+            connector_allowed: false,
+            fullscreen_covered: false,
+            has_maximized: false,
+            connector_window: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TaskbarScan {
+    slots: [TaskbarSlot; MAX_SOLID_MONITORS],
+    count: usize,
+}
+
+impl TaskbarScan {
+    pub fn slots(&self) -> &[TaskbarSlot] {
+        &self.slots[..self.count]
+    }
+
+    pub fn maximized_monitors(&self, out: &mut [isize; MAX_SOLID_MONITORS]) -> usize {
+        let mut len = 0usize;
+        for slot in self.slots() {
+            if slot.has_maximized && slot.monitor_raw != 0 && len < out.len() {
+                out[len] = slot.monitor.0 as isize;
+                len += 1;
+            }
+        }
+        len
+    }
+
+    pub fn topology(&self) -> TaskbarTopology {
+        let mut sig = [(0isize, 0u64); MAX_SOLID_MONITORS];
+        for (dst, slot) in sig.iter_mut().zip(self.slots()) {
+            *dst = (slot.taskbar.0 as isize, slot.monitor_raw);
+        }
+        sig[..self.count].sort_unstable_by_key(|&(hwnd, _)| hwnd as usize);
+        sig
+    }
+}
+
 pub struct Connector {
     hwnd: HWND,
     sample: Option<Dib>,
@@ -230,7 +312,11 @@ impl Connector {
                 CLASS_READY.store(true, Ordering::Release);
             }
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE,
                 CLASS,
                 w!("TransparentBar connector"),
                 WS_POPUP,
@@ -285,58 +371,24 @@ impl Connector {
         self.image = None;
     }
 
-    /// True while sampling a maximized window; errors never leave a stale strip visible.
-    pub fn update(&mut self, enabled: bool) -> Result<ConnectorState> {
-        let result = self.update_inner(enabled);
+    fn update_slot(&mut self, slot: &TaskbarSlot) -> Result<ConnectorState> {
+        let result = self.update_slot_inner(slot);
         if result.is_err() {
             self.hide();
         }
         result
     }
 
-    fn update_inner(&mut self, enabled: bool) -> Result<ConnectorState> {
-        if !enabled {
-            self.hide();
-            return Ok(ConnectorState::Hidden);
-        }
-        // A remote desktop session usually hides the local taskbar, so sampling it is wasted work.
-        if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
-            self.hide();
-            return Ok(ConnectorState::Hidden);
-        }
-        // DWM composition off means screen captures can return blank pixels.
-        if !dwm_composition_enabled() {
-            self.hide();
-            return Ok(ConnectorState::Hidden);
-        }
-        let fg = unsafe { GetForegroundWindow() };
-        if fg.is_invalid()
-            || !unsafe { IsWindowVisible(fg).as_bool() }
-            || !unsafe { IsZoomed(fg).as_bool() }
-        {
-            self.hide();
-            return Ok(ConnectorState::Hidden);
-        }
-        let (taskbar, monitor) = match find_docked_taskbar(fg) {
-            Some(found) => found,
-            None => {
-                self.hide();
-                return Ok(ConnectorState::Hidden);
-            }
-        };
-        let mut bar = RECT::default();
-        unsafe {
-            GetWindowRect(taskbar, &mut bar)?;
-        }
+    fn update_slot_inner(&mut self, slot: &TaskbarSlot) -> Result<ConnectorState> {
+        let bar = slot.bar;
+        let m = slot.metrics;
         let bar_height = bar.bottom - bar.top;
-        let m = metrics(dpi_for_window(taskbar));
-        // Keep the strip proportional on thin taskbars and bounded on ultra-wide screens.
         let max_height = (bar_height * MAX_STRIP_FRACTION / MAX_STRIP_FRACTION_DEN)
             .max(m.seam + 8)
             .min(m.strip);
         let width = (bar.right - bar.left).min(MAX_STRIP_WIDTH);
         let height = max_height.min(bar_height + m.seam);
-        if width <= 0 || height < 8 || maximised_above(fg, monitor, &bar, &m).is_none() {
+        if width <= 0 || height < 8 {
             self.hide();
             return Ok(ConnectorState::Hidden);
         }
@@ -438,22 +490,39 @@ impl Connector {
             self.uploaded.clone_from(&self.shown);
         }
         unsafe {
-            let previous = GetWindow(taskbar, GW_HWNDPREV).unwrap_or_default();
-            let needs_pos = !self.visible || self.last_rect != Some(rect) || previous != self.hwnd;
+            // Place the topmost connector directly behind its monitor's transparent taskbar so
+            // taskbar icons and clock stay crisp on top while the strip bridges above maximized windows.
+            let taskbar = slot.taskbar;
+            let taskbar_topmost =
+                (GetWindowLongW(taskbar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+            let mut self_topmost =
+                (GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+            if taskbar_topmost && !self_topmost {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+                self_topmost = true;
+            }
+            let behind_taskbar = GetWindow(taskbar, GW_HWNDNEXT).unwrap_or_default();
+            let in_place = behind_taskbar == self.hwnd && (!taskbar_topmost || self_topmost);
+            let needs_pos = !self.visible || self.last_rect != Some(rect) || !in_place;
             if needs_pos {
                 let flags = SWP_NOACTIVATE
                     | SWP_SHOWWINDOW
-                    | if previous == self.hwnd {
+                    | if in_place {
                         SWP_NOZORDER
                     } else {
                         SET_WINDOW_POS_FLAGS(0)
                     };
-                let after = if previous.is_invalid() {
-                    HWND_TOPMOST
-                } else {
-                    previous
-                };
-                SetWindowPos(self.hwnd, after, rect.left, rect.top, width, height, flags)?;
+                SetWindowPos(
+                    self.hwnd, taskbar, rect.left, rect.top, width, height, flags,
+                )?;
                 self.visible = true;
             }
         }
@@ -479,6 +548,83 @@ impl Drop for Connector {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+struct MonitorConnector {
+    taskbar: HWND,
+    strip: Connector,
+}
+
+#[derive(Default)]
+pub struct ConnectorManager {
+    entries: Vec<MonitorConnector>,
+}
+
+impl ConnectorManager {
+    pub fn update(
+        &mut self,
+        enabled: bool,
+        solid_state: SolidState,
+        scan: &TaskbarScan,
+    ) -> ConnectorState {
+        if !enabled {
+            self.clear();
+            return ConnectorState::Hidden;
+        }
+        if scan.count == 0 || !dwm_composition_enabled() {
+            self.hide_all();
+            return ConnectorState::Hidden;
+        }
+        // Drop overlays whose taskbar window disappeared (e.g. monitor unplugged or mirror mode).
+        self.entries.retain(|entry| {
+            scan.slots()
+                .iter()
+                .any(|slot| slot.taskbar == entry.taskbar)
+                && unsafe { IsWindow(entry.taskbar).as_bool() }
+        });
+
+        let mut aggregate = ConnectorState::Hidden;
+        for slot in scan.slots() {
+            let slot_solid =
+                solid_state.solid_all || solid_state.contains_monitor(slot.monitor_raw);
+            let wants_strip = !slot_solid && slot.connector_window.is_some();
+            if !wants_strip {
+                if let Some(entry) = self.entries.iter_mut().find(|e| e.taskbar == slot.taskbar) {
+                    entry.strip.hide();
+                }
+                continue;
+            }
+            let pos = if let Some(idx) = self.entries.iter().position(|e| e.taskbar == slot.taskbar)
+            {
+                idx
+            } else {
+                let Ok(strip) = Connector::create() else {
+                    continue;
+                };
+                self.entries.push(MonitorConnector {
+                    taskbar: slot.taskbar,
+                    strip,
+                });
+                self.entries.len() - 1
+            };
+            let state = self.entries[pos]
+                .strip
+                .update_slot(slot)
+                .unwrap_or(ConnectorState::Hidden);
+            aggregate = combine_connector_state(aggregate, state);
+        }
+        aggregate
+    }
+
+    pub fn hide_all(&mut self) {
+        for entry in &mut self.entries {
+            entry.strip.hide();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -737,154 +883,207 @@ pub(crate) fn fill_gradient_columns(
     fill_gradient_columns_with_alphas(pixels, width, height, columns, &row_alphas);
 }
 
-pub fn has_eligible_foreground() -> bool {
+fn push_taskbar_slot(scan: &mut TaskbarScan, hwnd: HWND) {
+    if hwnd.is_invalid() || scan.count >= scan.slots.len() {
+        return;
+    }
     unsafe {
-        if GetSystemMetrics(SM_REMOTESESSION) != 0 || !dwm_composition_enabled() {
-            return false;
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return;
         }
-        let fg = GetForegroundWindow();
-        !fg.is_invalid() && IsWindowVisible(fg).as_bool() && IsZoomed(fg).as_bool()
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if mon.is_invalid() {
+            return;
+        }
+        let mon_raw = mon.0 as usize as u64;
+        if scan.slots[..scan.count]
+            .iter()
+            .any(|slot| slot.monitor_raw == mon_raw)
+        {
+            return;
+        }
+        let mut bar = RECT::default();
+        if GetWindowRect(hwnd, &mut bar).is_err() || bar.right <= bar.left || bar.bottom <= bar.top
+        {
+            return;
+        }
+        let m = metrics(dpi_for_window(hwnd));
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (rc_monitor, connector_allowed) = if GetMonitorInfoW(mon, &mut info).as_bool() {
+            (
+                info.rcMonitor,
+                is_connector_eligible_bar(&bar, &info.rcMonitor, &info.rcWork, &m),
+            )
+        } else {
+            (RECT::default(), false)
+        };
+        scan.slots[scan.count] = TaskbarSlot {
+            taskbar: hwnd,
+            monitor: mon,
+            monitor_raw: mon_raw,
+            bar,
+            rc_monitor,
+            metrics: m,
+            connector_allowed,
+            fullscreen_covered: false,
+            has_maximized: false,
+            connector_window: None,
+        };
+        scan.count += 1;
     }
 }
 
-fn push_taskbar_monitor(out: &mut [isize; 8], count: &mut usize, hwnd: HWND) {
-    if hwnd.is_invalid() || *count >= out.len() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
-        return;
-    }
-    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
-    if mon.is_invalid() {
-        return;
-    }
-    let raw = mon.0 as isize;
-    if !out[..*count].contains(&raw) {
-        out[*count] = raw;
-        *count += 1;
-    }
-}
-
-fn collect_taskbar_monitors(out: &mut [isize; 8]) -> usize {
-    let mut count = 0usize;
+fn collect_taskbar_slots() -> TaskbarScan {
+    let mut scan = TaskbarScan::default();
     unsafe {
         if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            push_taskbar_monitor(out, &mut count, primary);
+            push_taskbar_slot(&mut scan, primary);
         }
         let mut child = HWND::default();
-        while count < out.len() {
+        while scan.count < scan.slots.len() {
             let Ok(next) = FindWindowExW(None, child, w!("Shell_SecondaryTrayWnd"), None) else {
                 break;
             };
             if next.is_invalid() {
                 break;
             }
-            push_taskbar_monitor(out, &mut count, next);
+            push_taskbar_slot(&mut scan, next);
             child = next;
         }
     }
-    count
+    scan
 }
 
-struct EnumZoomedState<'a> {
-    taskbar_monitors: &'a [isize],
-    out: &'a mut [isize; 8],
-    count: usize,
+#[inline]
+fn wide_eq_ascii(wide: &[u16], ascii: &[u8]) -> bool {
+    wide.len() == ascii.len()
+        && wide
+            .iter()
+            .zip(ascii.iter())
+            .all(|(&w, &b)| w == u16::from(b))
 }
 
-unsafe extern "system" fn enum_zoomed_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+#[inline]
+fn is_desktop_host_class_utf16(class: &[u16]) -> bool {
+    wide_eq_ascii(class, b"Progman") || wide_eq_ascii(class, b"WorkerW")
+}
+
+unsafe extern "system" fn enum_taskbar_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if lparam.0 == 0 {
         return FALSE;
     }
-    let state = &mut *(lparam.0 as *mut EnumZoomedState<'_>);
-    if let Some(monitor) = eligible_zoomed_window_monitor(hwnd, state.taskbar_monitors) {
-        if !state.out[..state.count].contains(&monitor) && state.count < state.out.len() {
-            state.out[state.count] = monitor;
-            state.count += 1;
-            if state.count == state.taskbar_monitors.len() {
-                return FALSE;
-            }
-        }
+    let scan = &mut *(lparam.0 as *mut TaskbarScan);
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return TRUE;
     }
-    TRUE
-}
-
-fn eligible_zoomed_window_monitor(hwnd: HWND, monitors: &[isize]) -> Option<isize> {
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool()
+    let mut name = [0u16; 64];
+    let length = GetClassNameW(hwnd, &mut name);
+    if length <= 0 {
+        return TRUE;
+    }
+    let class = &name[..length as usize];
+    if is_desktop_host_class_utf16(class) {
+        // Reaching the active desktop host (`SHELLDLL_DefView`) means any lower windows are behind
+        // the desktop wallpaper (e.g. during Win+D Show Desktop), so stop scanning.
+        if FindWindowExW(hwnd, None, w!("SHELLDLL_DefView"), None).is_ok() {
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if is_shell_class_utf16(class) {
+        return TRUE;
+    }
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0)) != 0 {
+        return TRUE;
+    }
+    if (ex_style & WS_EX_LAYERED.0) != 0 {
+        let mut alpha = 255u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && (flags & LWA_ALPHA).0 != 0
+            && alpha == 0
         {
-            return None;
+            return TRUE;
         }
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
-            return None;
-        }
-        let mut name = [0u16; 64];
-        let length = GetClassNameW(hwnd, &mut name);
-        if length <= 0 || is_shell_class_utf16(&name[..length as usize]) {
-            return None;
-        }
-        let mut cloaked: u32 = 0;
-        let hr = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            size_of::<u32>() as u32,
-        );
-        if hr.is_ok() && cloaked != 0 {
-            return None;
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err()
-            || rect.right <= rect.left
-            || rect.bottom <= rect.top
-        {
-            return None;
-        }
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
-        let raw = monitor.0 as isize;
-        (!monitor.is_invalid() && monitors.contains(&raw)).then_some(raw)
     }
-}
-
-#[cfg(test)]
-fn is_eligible_zoomed_window_in_monitors(hwnd: HWND, monitors: &[isize]) -> bool {
-    eligible_zoomed_window_monitor(hwnd, monitors).is_some()
-}
-
-fn maximized_windows_on_monitors(taskbar_monitors: &[isize], out: &mut [isize; 8]) -> usize {
-    if taskbar_monitors.is_empty() {
-        return 0;
+    let mut cloaked: u32 = 0;
+    let hr = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast(),
+        size_of::<u32>() as u32,
+    );
+    if hr.is_ok() && cloaked != 0 {
+        return TRUE;
     }
-    let mut state = EnumZoomedState {
-        taskbar_monitors,
-        out,
-        count: 0,
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() || rect.right <= rect.left || rect.bottom <= rect.top
+    {
+        return TRUE;
+    }
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if monitor.is_invalid() {
+        return TRUE;
+    }
+    let mon_raw = monitor.0 as usize as u64;
+    let Some(slot) = scan.slots[..scan.count]
+        .iter_mut()
+        .find(|slot| slot.monitor_raw == mon_raw)
+    else {
+        return TRUE;
     };
+    if slot.connector_allowed
+        && slot.connector_window.is_none()
+        && is_fullscreen_on_monitor(&rect, &slot.rc_monitor, &slot.bar, &slot.metrics)
+    {
+        slot.fullscreen_covered = true;
+    }
+    if IsZoomed(hwnd).as_bool() {
+        slot.has_maximized = true;
+        if slot.connector_allowed
+            && !slot.fullscreen_covered
+            && slot.connector_window.is_none()
+            && is_docked_above_taskbar(&rect, &slot.bar, &slot.metrics)
+        {
+            slot.connector_window = Some(hwnd);
+        }
+    }
+    let all_done = scan.slots[..scan.count].iter().all(|s| {
+        s.has_maximized
+            && (!s.connector_allowed || s.fullscreen_covered || s.connector_window.is_some())
+    });
+    if all_done {
+        FALSE
+    } else {
+        TRUE
+    }
+}
+
+fn scan_windows_for_slots(scan: &mut TaskbarScan) {
+    if scan.count == 0 {
+        return;
+    }
     unsafe {
         let _ = EnumWindows(
-            Some(enum_zoomed_window),
-            LPARAM((&mut state as *mut EnumZoomedState<'_>).cast::<c_void>() as isize),
+            Some(enum_taskbar_windows),
+            LPARAM((scan as *mut TaskbarScan).cast::<c_void>() as isize),
         );
     }
-    state.count
 }
 
-/// Collects taskbar monitors that currently host at least one visible, non-minimized maximized window.
-pub fn maximized_taskbar_monitors(out: &mut [isize; 8]) -> usize {
+/// Scans every visible taskbar monitor in one top-to-bottom Z-order pass for both
+/// `Solid on maximized window` and per-monitor `Taskbar connector` state.
+pub fn scan_taskbar_monitors() -> TaskbarScan {
     if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
-        return 0;
+        return TaskbarScan::default();
     }
-    let mut monitors = [0isize; 8];
-    let count = collect_taskbar_monitors(&mut monitors);
-    maximized_windows_on_monitors(&monitors[..count], out)
-}
-
-/// Returns the monitor handle of the foreground window when valid.
-pub fn foreground_monitor() -> Option<u64> {
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.is_invalid() {
-        return None;
-    }
-    let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) };
-    (!mon.is_invalid()).then_some(mon.0 as u64)
+    let mut scan = collect_taskbar_slots();
+    scan_windows_for_slots(&mut scan);
+    scan
 }
 
 /// Check DWM composition directly via dwmapi instead of dynamic GetProcAddress lookup.
@@ -903,13 +1102,7 @@ const SHELL_CLASSES: [&[u8]; 6] = [
 
 #[inline]
 fn is_shell_class_utf16(class: &[u16]) -> bool {
-    SHELL_CLASSES.iter().any(|&name| {
-        class.len() == name.len()
-            && class
-                .iter()
-                .zip(name.iter())
-                .all(|(&w, &b)| w == u16::from(b))
-    })
+    SHELL_CLASSES.iter().any(|&name| wide_eq_ascii(class, name))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -927,81 +1120,46 @@ pub(crate) fn is_docked_above_taskbar(window: &RECT, bar: &RECT, m: &Metrics) ->
     window.bottom >= bar.top - m.slack && window.bottom <= bar.top + overhang
 }
 
+pub(crate) fn is_connector_eligible_bar(
+    bar: &RECT,
+    rc_monitor: &RECT,
+    rc_work: &RECT,
+    m: &Metrics,
+) -> bool {
+    let bar_height = bar.bottom - bar.top;
+    let bar_width = bar.right - bar.left;
+    if bar_height < m.seam + 8 || bar_width <= 0 {
+        return false;
+    }
+    // Allow 2 px edge tolerance for fractional-DPI rounding on mixed-DPI multi-monitor setups.
+    (bar.bottom - rc_monitor.bottom).abs() <= MONITOR_EDGE_TOLERANCE
+        && (bar.left - rc_monitor.left).abs() <= MONITOR_EDGE_TOLERANCE
+        && (bar.right - rc_monitor.right).abs() <= MONITOR_EDGE_TOLERANCE
+        && rc_work.bottom <= bar.top + m.overhang
+        && sample_top(bar.top - m.seam, m.sample_rows) >= rc_monitor.top
+}
+
+pub(crate) fn is_fullscreen_on_monitor(
+    window: &RECT,
+    rc_monitor: &RECT,
+    bar: &RECT,
+    m: &Metrics,
+) -> bool {
+    if rc_monitor.right <= rc_monitor.left || rc_monitor.bottom <= rc_monitor.top {
+        return false;
+    }
+    window.left <= rc_monitor.left + MONITOR_EDGE_TOLERANCE
+        && window.top <= rc_monitor.top + MONITOR_EDGE_TOLERANCE
+        && window.right >= rc_monitor.right - MONITOR_EDGE_TOLERANCE
+        && window.bottom >= rc_monitor.bottom - MONITOR_EDGE_TOLERANCE
+        && !is_docked_above_taskbar(window, bar, m)
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if message == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
     }
     DefWindowProcW(hwnd, message, wp, lp)
-}
-
-pub(crate) fn find_docked_taskbar(fg: HWND) -> Option<(HWND, HMONITOR)> {
-    unsafe {
-        let fg_monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
-        if fg_monitor.is_invalid() {
-            return None;
-        }
-        // Primary bottom taskbar
-        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !primary.is_invalid()
-                && IsWindowVisible(primary).as_bool()
-                && MonitorFromWindow(primary, MONITOR_DEFAULTTONULL) == fg_monitor
-            {
-                return Some((primary, fg_monitor));
-            }
-        }
-        // Secondary taskbar on multi-monitor setups
-        let mut child = HWND::default();
-        while let Ok(next) = FindWindowExW(None, child, w!("Shell_SecondaryTrayWnd"), None) {
-            if next.is_invalid() {
-                break;
-            }
-            if IsWindowVisible(next).as_bool()
-                && MonitorFromWindow(next, MONITOR_DEFAULTTONULL) == fg_monitor
-            {
-                return Some((next, fg_monitor));
-            }
-            child = next;
-        }
-        None
-    }
-}
-
-fn maximised_above(fg: HWND, monitor: HMONITOR, bar: &RECT, m: &Metrics) -> Option<RECT> {
-    unsafe {
-        // Fast local checks first to avoid unnecessary shell RPCs on ineligible windows.
-        let mut name = [0u16; 64];
-        let length = GetClassNameW(fg, &mut name);
-        if length <= 0 || is_shell_class_utf16(&name[..length as usize]) {
-            return None;
-        }
-        let mut rect = RECT::default();
-        GetWindowRect(fg, &mut rect).ok()?;
-        if !is_docked_above_taskbar(&rect, bar, m) {
-            return None;
-        }
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool()
-            || bar.bottom != info.rcMonitor.bottom
-            || bar.left != info.rcMonitor.left
-            || bar.right != info.rcMonitor.right
-            || info.rcWork.bottom > bar.top + m.overhang
-            || sample_top(bar.top - m.seam, m.sample_rows) < info.rcMonitor.top
-        {
-            return None;
-        }
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if matches!(
-                state,
-                QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_APP
-            ) {
-                return None;
-            }
-        }
-        Some(rect)
-    }
 }
 
 #[cfg(test)]
@@ -1119,10 +1277,9 @@ mod tests {
 
     #[test]
     fn hidden_taskbars_are_excluded_from_monitor_list() -> Result<()> {
-        let mut out = [0isize; 8];
-        let mut count = 0;
-        push_taskbar_monitor(&mut out, &mut count, HWND::default());
-        assert_eq!(count, 0);
+        let mut scan = TaskbarScan::default();
+        push_taskbar_slot(&mut scan, HWND::default());
+        assert_eq!(scan.slots().len(), 0);
 
         unsafe extern "system" fn noop_wndproc(
             hwnd: HWND,
@@ -1156,8 +1313,12 @@ mod tests {
                 instance,
                 None,
             )?;
-            push_taskbar_monitor(&mut out, &mut count, hidden);
-            assert_eq!(count, 0, "invisible secondary taskbar must be ignored");
+            push_taskbar_slot(&mut scan, hidden);
+            assert_eq!(
+                scan.slots().len(),
+                0,
+                "invisible secondary taskbar must be ignored"
+            );
             let _ = DestroyWindow(hidden);
         }
         Ok(())
@@ -1317,36 +1478,220 @@ mod tests {
 
             let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
             assert!(!mon.is_invalid());
-            let monitors = [mon.0 as isize];
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            assert!(GetMonitorInfoW(mon, &mut info).as_bool());
+
+            let make_scan = |m: HMONITOR, rc_mon: RECT| {
+                let mut scan = TaskbarScan::default();
+                scan.slots[0] = TaskbarSlot {
+                    taskbar: HWND(0x100usize as *mut c_void),
+                    monitor: m,
+                    monitor_raw: m.0 as usize as u64,
+                    bar: RECT {
+                        left: rc_mon.left,
+                        top: rc_mon.bottom - 48,
+                        right: rc_mon.right,
+                        bottom: rc_mon.bottom,
+                    },
+                    rc_monitor: rc_mon,
+                    metrics: metrics(96),
+                    connector_allowed: true,
+                    ..TaskbarSlot::default()
+                };
+                scan.count = 1;
+                scan
+            };
+
+            let scan_one = |target: HWND| {
+                let mut scan = make_scan(mon, info.rcMonitor);
+                let _ = enum_taskbar_windows(
+                    target,
+                    LPARAM((&mut scan as *mut TaskbarScan).cast::<c_void>() as isize),
+                );
+                scan
+            };
 
             // Hidden or normal non-maximized window must not trigger solid taskbar.
-            let mut matched = [0isize; 8];
-            assert!(!is_eligible_zoomed_window_in_monitors(hwnd, &monitors));
+            assert!(!scan_one(hwnd).slots()[0].has_maximized);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            assert!(!is_eligible_zoomed_window_in_monitors(hwnd, &monitors));
-            assert_eq!(maximized_windows_on_monitors(&[], &mut matched), 0);
+            assert!(!scan_one(hwnd).slots()[0].has_maximized);
 
             // Maximized visible app window triggers solid taskbar for its monitor.
             let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
             assert!(IsZoomed(hwnd).as_bool());
-            assert!(is_eligible_zoomed_window_in_monitors(hwnd, &monitors));
-            assert_eq!(maximized_windows_on_monitors(&monitors, &mut matched), 1);
+            let zoomed_scan = scan_one(hwnd);
+            assert!(zoomed_scan.slots()[0].has_maximized);
+            let mut matched = [0isize; MAX_SOLID_MONITORS];
+            assert_eq!(zoomed_scan.maximized_monitors(&mut matched), 1);
             assert_eq!(matched[0], mon.0 as isize);
 
             // Minimizing a maximized window keeps WS_MAXIMIZE set in Win32,
             // so IsIconic must exclude it cleanly.
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
             assert!(IsIconic(hwnd).as_bool());
-            assert!(!is_eligible_zoomed_window_in_monitors(hwnd, &monitors));
+            assert!(!scan_one(hwnd).slots()[0].has_maximized);
 
             // Toolwindows must not trigger solid taskbar even if maximized.
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, WS_EX_TOOLWINDOW.0 as i32);
             let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-            assert!(!is_eligible_zoomed_window_in_monitors(hwnd, &monitors));
+            assert!(!scan_one(hwnd).slots()[0].has_maximized);
+
+            // Click-through overlays (`WS_EX_TRANSPARENT`) must not trigger solid taskbar or fullscreen cover.
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, WS_EX_TRANSPARENT.0 as i32);
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            let overlay_scan = scan_one(hwnd);
+            assert!(!overlay_scan.slots()[0].has_maximized);
+            assert!(!overlay_scan.slots()[0].fullscreen_covered);
+
+            // Invisible 0-opacity layered windows must also be ignored.
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, WS_EX_LAYERED.0 as i32);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            assert!(!scan_one(hwnd).slots()[0].has_maximized);
 
             let _ = DestroyWindow(hwnd);
         }
         Ok(())
+    }
+
+    #[test]
+    fn connector_bar_eligibility_tolerates_fractional_dpi_and_rejects_autohide_or_top() {
+        let m = metrics(144);
+        let mon = RECT {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1440,
+        };
+        let work = RECT {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1368,
+        };
+        // Exact bottom bar on left-positioned 1440p monitor.
+        let exact_bar = RECT {
+            left: -2560,
+            top: 1368,
+            right: 0,
+            bottom: 1440,
+        };
+        assert!(is_connector_eligible_bar(&exact_bar, &mon, &work, &m));
+
+        // 1-2 px fractional DPI rounding on left/right/bottom stays eligible.
+        let rounded_bar = RECT {
+            left: -2559,
+            top: 1368,
+            right: -1,
+            bottom: 1439,
+        };
+        assert!(is_connector_eligible_bar(&rounded_bar, &mon, &work, &m));
+
+        // Auto-hide expanded (`rcWork.bottom == rcMonitor.bottom`) is rejected.
+        let autohide_work = mon;
+        assert!(!is_connector_eligible_bar(
+            &exact_bar,
+            &mon,
+            &autohide_work,
+            &m
+        ));
+
+        // Auto-hide collapsed (2 px tall) is rejected.
+        let collapsed_bar = RECT {
+            top: 1438,
+            ..exact_bar
+        };
+        assert!(!is_connector_eligible_bar(
+            &collapsed_bar,
+            &mon,
+            &autohide_work,
+            &m
+        ));
+
+        // Top-docked taskbar is rejected.
+        let top_bar = RECT {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 72,
+        };
+        assert!(!is_connector_eligible_bar(&top_bar, &mon, &work, &m));
+    }
+
+    #[test]
+    fn fullscreen_detection_and_state_combination_are_per_monitor_and_prioritized() {
+        let m = metrics(96);
+        let mon = RECT {
+            left: 1920,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        let bar = RECT {
+            left: 1920,
+            top: 1392,
+            right: 4480,
+            bottom: 1440,
+        };
+        let maximized = RECT {
+            left: 1912,
+            top: -8,
+            right: 4488,
+            bottom: 1400,
+        };
+        let fullscreen = RECT {
+            left: 1920,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        assert!(!is_fullscreen_on_monitor(&maximized, &mon, &bar, &m));
+        assert!(is_fullscreen_on_monitor(&fullscreen, &mon, &bar, &m));
+
+        assert_eq!(
+            combine_connector_state(ConnectorState::Hidden, ConnectorState::Quiescent),
+            ConnectorState::Quiescent
+        );
+        assert_eq!(
+            combine_connector_state(ConnectorState::Quiescent, ConnectorState::Settled),
+            ConnectorState::Settled
+        );
+        assert_eq!(
+            combine_connector_state(ConnectorState::Settled, ConnectorState::Active),
+            ConnectorState::Active
+        );
+        assert_eq!(
+            combine_connector_state(ConnectorState::Active, ConnectorState::Hidden),
+            ConnectorState::Active
+        );
+    }
+
+    #[test]
+    fn taskbar_topology_is_order_independent_for_same_taskbars() {
+        let mut a = TaskbarScan::default();
+        a.slots[0].taskbar = HWND(0x200usize as *mut c_void);
+        a.slots[0].monitor_raw = 0x20002;
+        a.slots[1].taskbar = HWND(0x100usize as *mut c_void);
+        a.slots[1].monitor_raw = 0x10001;
+        a.count = 2;
+
+        let mut b = TaskbarScan::default();
+        b.slots[0].taskbar = HWND(0x100usize as *mut c_void);
+        b.slots[0].monitor_raw = 0x10001;
+        b.slots[1].taskbar = HWND(0x200usize as *mut c_void);
+        b.slots[1].monitor_raw = 0x20002;
+        b.count = 2;
+
+        assert_eq!(a.topology(), b.topology());
+
+        // Moving one taskbar to a new HMONITOR changes the topology signature.
+        b.slots[1].monitor_raw = 0x30003;
+        assert_ne!(a.topology(), b.topology());
     }
 }

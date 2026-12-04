@@ -6,7 +6,7 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -15,7 +15,7 @@ use windows::{
     core::{s, w, Error, Result, PCSTR, PCWSTR, PWSTR},
     Win32::{
         Foundation::*,
-        Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL},
+        Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
         Security::{
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
             EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
@@ -83,6 +83,7 @@ static SOLID_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONNECTOR_VISIBLE: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static SETTINGS_DIRTY: AtomicBool = AtomicBool::new(false);
+static DISPLAY_REFRESH_STEPS: AtomicU8 = AtomicU8::new(0);
 static NEEDS_LEGACY_REFRESH: AtomicBool = AtomicBool::new(true);
 static CONNECTOR_TIMER_MS: AtomicU32 = AtomicU32::new(0);
 
@@ -385,7 +386,11 @@ fn verify_bridge_dll() -> Result<(PathBuf, OwnedHandle)> {
             FILE_FLAG_OPEN_REPARSE_POINT,
             None,
         )
-        .map_err(|_| {
+        .map_err(|err| {
+            protocol::trace(&format!(
+                "Host.BridgeOpenFailed path={} err={err}",
+                bridge_candidate.display()
+            ));
             Error::new(
                 E_FAIL,
                 format!("{BRIDGE_FILE} must be in the application folder."),
@@ -573,8 +578,8 @@ impl XamlSession {
             Ok(WaitForSingleObject(self.ready, 0) == WAIT_OBJECT_0)
         }
     }
-    fn set_policy(&self, policy: SolidState) -> Result<()> {
-        if self.status.policy() == policy {
+    fn set_policy(&self, policy: SolidState, force: bool) -> Result<()> {
+        if !force && self.status.policy() == policy {
             return Ok(());
         }
         self.status.set_policy(policy);
@@ -675,9 +680,10 @@ impl TaskbarService {
                             self.saved.push((hwnd, original));
                             original
                         };
-                        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+                        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                         let make_solid = self.policy.solid_all
-                            || (!mon.is_invalid() && self.policy.contains_monitor(mon.0 as u64));
+                            || (!mon.is_invalid()
+                                && self.policy.contains_monitor(mon.0 as usize as u64));
                         let mut desired = if make_solid {
                             original
                         } else {
@@ -710,13 +716,13 @@ impl TaskbarService {
         }
         Ok(true)
     }
-    fn set_policy(&mut self, policy: SolidState) -> Result<()> {
-        if self.policy == policy {
+    fn set_policy(&mut self, policy: SolidState, force: bool) -> Result<()> {
+        if !force && self.policy == policy {
             return Ok(());
         }
         self.policy = policy;
         if let Some(session) = &self.xaml {
-            return session.set_policy(policy);
+            return session.set_policy(policy, force);
         }
         self.apply_legacy().map(|_| ())
     }
@@ -1137,10 +1143,14 @@ fn taskbar_timer_interval(
     solid_active: bool,
     state: connector::ConnectorState,
 ) -> Option<u32> {
-    if solid_active {
-        return Some(CONNECTOR_IDLE_MS);
+    let connector_ms = connector_interval(connector_enabled, state);
+    let solid_ms = solid_active.then_some(CONNECTOR_IDLE_MS);
+    match (connector_ms, solid_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
-    connector_interval(connector_enabled, state)
 }
 
 #[derive(Clone, Copy)]
@@ -1157,13 +1167,13 @@ impl DynamicPolicy {
     }
 }
 
-fn resolve_solid_state(policy: DynamicPolicy) -> SolidState {
+fn resolve_solid_state(policy: DynamicPolicy, scan: &connector::TaskbarScan) -> SolidState {
     if policy.pause_transparency {
         return SolidState::SOLID_ALL;
     }
     if policy.solid_maximized && !policy.paused {
         let mut monitors = [0isize; MAX_SOLID_MONITORS];
-        let count = connector::maximized_taskbar_monitors(&mut monitors);
+        let count = scan.maximized_monitors(&mut monitors);
         return SolidState::from_monitors(false, &monitors[..count]);
     }
     SolidState::TRANSPARENT_ALL
@@ -1172,19 +1182,23 @@ fn resolve_solid_state(policy: DynamicPolicy) -> SolidState {
 fn update_dynamic_taskbar(
     hwnd: HWND,
     service: Option<&mut TaskbarService>,
-    strip: &mut Option<connector::Connector>,
+    connectors: &mut connector::ConnectorManager,
+    last_topology: &mut Option<connector::TaskbarTopology>,
     policy: DynamicPolicy,
+    force_policy: bool,
 ) {
     let was_visible = CONNECTOR_VISIBLE.load(Ordering::Relaxed);
     if policy.any_pause() {
         if policy.pause_transparency {
             SOLID_ACTIVE.store(false, Ordering::Relaxed);
             if let Some(svc) = service {
-                let _ = svc.set_policy(SolidState::SOLID_ALL);
+                let _ = svc.set_policy(SolidState::SOLID_ALL, force_policy);
             }
         }
-        if let Some(s) = strip.as_mut() {
-            s.hide();
+        if policy.connector_enabled {
+            connectors.hide_all();
+        } else {
+            connectors.clear();
         }
         CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
         let _ = sync_connector_timer(hwnd, None, &CONNECTOR_TIMER_MS);
@@ -1192,53 +1206,25 @@ fn update_dynamic_taskbar(
         return;
     }
 
-    let solid_state = resolve_solid_state(policy);
+    let scan = connector::scan_taskbar_monitors();
+    let topology = scan.topology();
+    let topology_changed = last_topology.is_some_and(|prev| prev != topology);
+    *last_topology = Some(topology);
+    let force = force_policy || topology_changed;
+
+    let solid_state = resolve_solid_state(policy, &scan);
     let any_solid = solid_state.any_solid();
     SOLID_ACTIVE.store(any_solid, Ordering::Relaxed);
     if let Some(svc) = service {
-        let _ = svc.set_policy(solid_state);
+        let _ = svc.set_policy(solid_state, force);
     }
 
-    let fg_solid = any_solid
-        && connector::foreground_monitor().is_none_or(|mon| solid_state.contains_monitor(mon));
-    let show_connector = policy.connector_enabled && !fg_solid;
-    if !show_connector {
-        if let Some(s) = strip.as_mut() {
-            s.hide();
-        }
-        if !policy.connector_enabled {
-            // Release the layered window and GDI/USER resources when connector is turned off.
-            drop(strip.take());
-        }
-        CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
-        let next = taskbar_timer_interval(false, any_solid, connector::ConnectorState::Hidden);
-        let _ = sync_connector_timer(hwnd, next, &CONNECTOR_TIMER_MS);
-        if was_visible {
-            trim_working_set();
-        }
-        return;
-    }
-
-    if strip.is_none() {
-        if !connector::has_eligible_foreground() {
-            CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
-            let next = taskbar_timer_interval(true, any_solid, connector::ConnectorState::Hidden);
-            let _ = sync_connector_timer(hwnd, next, &CONNECTOR_TIMER_MS);
-            return;
-        }
-        *strip = connector::Connector::create().ok();
-    }
-    let state = strip
-        .as_mut()
-        .and_then(|s| s.update(true).ok())
-        .unwrap_or(connector::ConnectorState::Hidden);
+    let state = connectors.update(policy.connector_enabled, solid_state, &scan);
     let now_visible = state != connector::ConnectorState::Hidden;
     CONNECTOR_VISIBLE.store(now_visible, Ordering::Relaxed);
-    let next = taskbar_timer_interval(strip.is_some(), any_solid, state);
+    let next = taskbar_timer_interval(policy.connector_enabled, any_solid, state);
     if !sync_connector_timer(hwnd, next, &CONNECTOR_TIMER_MS) {
-        if let Some(s) = strip.as_mut() {
-            s.hide();
-        }
+        connectors.hide_all();
         CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
         protocol::trace("Connector timer could not be created; strip hidden.");
     }
@@ -1301,7 +1287,7 @@ fn command(hwnd: HWND, id: usize) -> Result<bool> {
         ABOUT => unsafe {
             MessageBoxW(
                 None,
-                w!("TransparentBar 0.2.8
+                w!("TransparentBar 0.2.9
 Native Rust, Windows 10 and 11 x64.
 Copyright 2026 Rafly Firmansyah.
 MIT License; may be redistributed under license terms. No warranty.
@@ -1355,6 +1341,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {
             if message == WM_SETTINGCHANGE {
                 SETTINGS_DIRTY.store(true, Ordering::Release);
+            }
+            if message == WM_DISPLAYCHANGE {
+                // Re-sync twice (500 ms + 1000 ms) so Explorer finishes repositioning secondary taskbars
+                // and reassigning HMONITOR handles across Extend / Duplicate / Single display switches.
+                DISPLAY_REFRESH_STEPS.store(2, Ordering::Release);
+            } else {
+                let _ = DISPLAY_REFRESH_STEPS.fetch_max(1, Ordering::AcqRel);
             }
             SetTimer(hwnd, REFRESH_TIMER_ID, 500, None);
             LRESULT(0)
@@ -1569,7 +1562,8 @@ fn run() -> Result<()> {
             let mut location_hook = HWINEVENTHOOK::default();
             let mut cloak_hook = HWINEVENTHOOK::default();
             let mut service: Option<TaskbarService> = None;
-            let mut connector: Option<connector::Connector> = None;
+            let mut connectors = connector::ConnectorManager::default();
+            let mut last_topology: Option<connector::TaskbarTopology> = None;
             let session_registered =
                 WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
             let mut policy = DynamicPolicy {
@@ -1579,6 +1573,7 @@ fn run() -> Result<()> {
                 paused: false,
             };
             SETTINGS_DIRTY.store(false, Ordering::Relaxed);
+            DISPLAY_REFRESH_STEPS.store(0, Ordering::Relaxed);
             SOLID_ACTIVE.store(false, Ordering::Relaxed);
             NEEDS_LEGACY_REFRESH.store(true, Ordering::Relaxed);
             CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
@@ -1602,7 +1597,7 @@ fn run() -> Result<()> {
                         cloak,
                         EVENT_OBJECT_CLOAKED,
                         EVENT_OBJECT_UNCLOAKED,
-                        active && policy.solid_maximized,
+                        active && (policy.solid_maximized || policy.connector_enabled),
                     );
                 };
                 sync_hooks(&mut location_hook, &mut cloak_hook, policy);
@@ -1611,6 +1606,7 @@ fn run() -> Result<()> {
                 let mut tray_ready = false;
                 let mut update_checked = false;
                 let mut trimmed_after_startup = false;
+                let mut initial_sync_done = false;
                 let mut retries = 3u8;
                 let mut generation = 1u32;
                 let mut readiness = 20u8;
@@ -1630,12 +1626,26 @@ fn run() -> Result<()> {
                         POWER_PAUSE_MESSAGE => {
                             policy.paused = true;
                             PAUSED.store(policy.any_pause(), Ordering::Relaxed);
-                            update_dynamic_taskbar(hwnd, service.as_mut(), &mut connector, policy);
+                            update_dynamic_taskbar(
+                                hwnd,
+                                service.as_mut(),
+                                &mut connectors,
+                                &mut last_topology,
+                                policy,
+                                false,
+                            );
                         }
                         POWER_RESUME_MESSAGE => {
                             policy.paused = false;
                             PAUSED.store(policy.any_pause(), Ordering::Relaxed);
-                            update_dynamic_taskbar(hwnd, service.as_mut(), &mut connector, policy);
+                            update_dynamic_taskbar(
+                                hwnd,
+                                service.as_mut(),
+                                &mut connectors,
+                                &mut last_topology,
+                                policy,
+                                true,
+                            );
                             if !policy.any_pause() {
                                 schedule(hwnd, 500)?;
                             }
@@ -1645,14 +1655,21 @@ fn run() -> Result<()> {
                                 update_dynamic_taskbar(
                                     hwnd,
                                     service.as_mut(),
-                                    &mut connector,
+                                    &mut connectors,
+                                    &mut last_topology,
                                     policy,
+                                    false,
                                 );
                             }
                         }
                         WM_TIMER if is_window_timer(hwnd, &msg, REFRESH_TIMER_ID) => {
                             // KillTimer leaves queued ticks behind; an already-removed timer is harmless.
                             let _ = KillTimer(hwnd, REFRESH_TIMER_ID);
+                            let display_steps = DISPLAY_REFRESH_STEPS.load(Ordering::Acquire);
+                            if display_steps > 0 {
+                                DISPLAY_REFRESH_STEPS.store(display_steps - 1, Ordering::Release);
+                            }
+                            let force_display = display_steps > 0;
                             if SETTINGS_DIRTY.swap(false, Ordering::AcqRel) {
                                 policy.connector_enabled = settings_flag(CONNECTOR_VALUE, true)
                                     .unwrap_or(policy.connector_enabled);
@@ -1663,15 +1680,26 @@ fn run() -> Result<()> {
                                     .unwrap_or(policy.pause_transparency);
                                 sync_hooks(&mut location_hook, &mut cloak_hook, policy);
                             }
-                            update_dynamic_taskbar(hwnd, service.as_mut(), &mut connector, policy);
                             if RESTART.swap(false, Ordering::AcqRel) {
                                 service = None;
+                                connectors.hide_all();
+                                CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
                                 generation = generation.wrapping_add(1).max(1);
                                 readiness = 20;
                                 tray_ready = false;
                                 trimmed_after_startup = false;
+                                initial_sync_done = false;
+                                last_topology = None;
                                 NEEDS_LEGACY_REFRESH.store(true, Ordering::Relaxed);
                                 retries = 3;
+                            }
+                            if policy.any_pause() || !policy.connector_enabled {
+                                if !policy.connector_enabled {
+                                    connectors.clear();
+                                } else {
+                                    connectors.hide_all();
+                                }
+                                CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
                             }
                             if !tray_ready {
                                 match add_tray(hwnd, application_icon.0) {
@@ -1705,7 +1733,8 @@ fn run() -> Result<()> {
                                     continue;
                                 }
                                 last_connect = Some(now);
-                                let initial_policy = resolve_solid_state(policy);
+                                let initial_scan = connector::scan_taskbar_monitors();
+                                let initial_policy = resolve_solid_state(policy, &initial_scan);
                                 match TaskbarService::connect(generation, initial_policy) {
                                     Ok(connected) => {
                                         service = Some(connected);
@@ -1735,7 +1764,19 @@ fn run() -> Result<()> {
                                     // XAML bridge stays active via Explorer callbacks; only legacy Win10 needs foreground refreshes.
                                     NEEDS_LEGACY_REFRESH
                                         .store(svc.xaml.is_none(), Ordering::Relaxed);
-                                    update_dynamic_taskbar(hwnd, Some(svc), &mut connector, policy);
+                                    let force_initial = !initial_sync_done;
+                                    initial_sync_done = true;
+                                    update_dynamic_taskbar(
+                                        hwnd,
+                                        Some(svc),
+                                        &mut connectors,
+                                        &mut last_topology,
+                                        policy,
+                                        force_initial || force_display,
+                                    );
+                                    if display_steps > 1 {
+                                        schedule(hwnd, 1000)?;
+                                    }
                                     if !trimmed_after_startup {
                                         trimmed_after_startup = true;
                                         trim_working_set();
@@ -1775,8 +1816,10 @@ fn run() -> Result<()> {
                                                 update_dynamic_taskbar(
                                                     hwnd,
                                                     service.as_mut(),
-                                                    &mut connector,
+                                                    &mut connectors,
+                                                    &mut last_topology,
                                                     policy,
+                                                    true,
                                                 );
                                             }
                                             _ => (),
@@ -1837,8 +1880,10 @@ fn run() -> Result<()> {
                                             update_dynamic_taskbar(
                                                 hwnd,
                                                 service.as_mut(),
-                                                &mut connector,
+                                                &mut connectors,
+                                                &mut last_topology,
                                                 policy,
+                                                true,
                                             );
                                         }
                                         let _ = reply.send(menu_ipc::IpcExecResult::Ok);
@@ -1917,13 +1962,14 @@ fn run() -> Result<()> {
             SOLID_MAXIMIZED_ENABLED.store(false, Ordering::Relaxed);
             SOLID_ACTIVE.store(false, Ordering::Relaxed);
             CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
+            DISPLAY_REFRESH_STEPS.store(0, Ordering::Relaxed);
             CONNECTOR_TIMER_MS.store(0, Ordering::Relaxed);
             let _ = KillTimer(hwnd, CONNECTOR_TIMER_ID);
             let _ = KillTimer(hwnd, REFRESH_TIMER_ID);
             if session_registered {
                 let _ = WTSUnRegisterSessionNotification(hwnd);
             }
-            drop(connector.take());
+            connectors.clear();
             let restore = if let Some(service) = service.take() {
                 service.restore()
             } else {
@@ -2398,9 +2444,14 @@ mod tests {
 
     #[test]
     fn taskbar_timer_interval_respects_solid_and_connector_states() {
-        // Active maximized solid state pauses connector sampling to 1000ms fallback check.
+        // When another monitor is solid while a non-solid monitor runs an active connector,
+        // keep the faster connector cadence instead of throttling to 1000 ms.
         assert_eq!(
             taskbar_timer_interval(true, true, connector::ConnectorState::Active),
+            Some(CONNECTOR_FAST_MS)
+        );
+        assert_eq!(
+            taskbar_timer_interval(true, true, connector::ConnectorState::Hidden),
             Some(CONNECTOR_IDLE_MS)
         );
         assert_eq!(
