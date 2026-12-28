@@ -94,6 +94,8 @@ Browse [all releases](https://github.com/Raflyf/transparentbar/releases) for ear
 | **Buy me a coffee** | Open the optional support page in your default browser |
 | **Exit** | Restore the saved appearance and exit |
 
+Hover any tray item to see a short popup description of what it does. The **Blur background** and **Acrylic background** descriptions also remind you that Windows **Transparency effects** must be enabled in `Settings > Personalization > Colors`.
+
 The tray menu uses English labels, supports keyboard navigation, and adapts to the Windows system dark or light theme. Opening the application again opens the existing instance's menu.
 
 For portable use, keep the executable and its versioned bridge DLL together. If you move the folder after enabling startup, disable and re-enable startup from the new location.

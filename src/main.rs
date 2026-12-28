@@ -1,13 +1,14 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, Once,
     },
     time::{Duration, Instant},
 };
@@ -15,7 +16,10 @@ use windows::{
     core::{s, w, Error, Result, PCSTR, PCWSTR, PWSTR},
     Win32::{
         Foundation::*,
-        Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
+        Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST,
+        },
         Security::{
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
             EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
@@ -39,7 +43,17 @@ use windows::{
             Threading::*,
             WindowsProgramming::DRIVE_REMOTE,
         },
-        UI::{Accessibility::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::*,
+            Controls::{
+                InitCommonControls, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK, TTM_ADDTOOLW,
+                TTM_GETBUBBLESIZE, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
+                TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOANIMATE, TTS_NOFADE, TTS_NOPREFIX,
+                TTTOOLINFOW,
+            },
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
 };
 
@@ -1079,7 +1093,8 @@ fn build_menu_items() -> Result<Vec<menu_ipc::MenuItemSpec>> {
     let background_mode = BackgroundMode::from_raw(settings_u32(BACKGROUND_MODE_VALUE, 0)?);
     let background_opacity = read_background_opacity()?;
     let auto_update = settings_flag(AUTO_UPDATE_VALUE, true)?;
-    let update_label = if updater::is_downloading() {
+    let downloading = updater::is_downloading();
+    let update_label = if downloading {
         match updater::available_tag() {
             Some(tag) => format!("&Downloading update ({tag})..."),
             None => "&Downloading update...".to_owned(),
@@ -1090,86 +1105,370 @@ fn build_menu_items() -> Result<Vec<menu_ipc::MenuItemSpec>> {
             None => "&Check for updates".to_owned(),
         }
     };
+    let update_description = if downloading {
+        "The update download is in progress. You will choose whether to run the installer when it finishes."
+    } else if updater::available_tag().is_some() {
+        "Download and launch the installer, or open the release on GitHub."
+    } else {
+        "Check GitHub Releases for a newer version of TransparentBar."
+    };
     Ok(vec![
         menu_ipc::MenuItemSpec {
             id: PAUSE_TRANSPARENCY,
             label: "Paus&e transparency".to_owned(),
+            description: "Temporarily restore the solid Windows taskbar and stop connector updates."
+                .to_owned(),
             checked: pause_transparency,
             separator_before: false,
         },
         menu_ipc::MenuItemSpec {
             id: SOLID_MAXIMIZED,
             label: "Solid on &maximized window".to_owned(),
+            description: "Use the solid Windows taskbar only on monitors that show a maximized window."
+                .to_owned(),
             checked: solid_maximized,
             separator_before: false,
         },
         menu_ipc::MenuItemSpec {
             id: CONNECTOR,
             label: "&Taskbar connector".to_owned(),
+            description: "Show the soft gradient strip behind supported maximized windows."
+                .to_owned(),
             checked: connector,
             separator_before: false,
         },
         menu_ipc::MenuItemSpec {
             id: BACKGROUND_TRANSPARENT,
             label: "&Transparent background".to_owned(),
+            description: "Make the taskbar fully transparent with no blur or tint.".to_owned(),
             checked: background_mode == BackgroundMode::Transparent,
             separator_before: true,
         },
         menu_ipc::MenuItemSpec {
             id: BACKGROUND_BLUR,
             label: "&Blur background".to_owned(),
+            description: "Use an untinted frosted-glass taskbar background. Requires Transparency effects enabled in Settings > Personalization > Colors."
+                .to_owned(),
             checked: background_mode == BackgroundMode::Blur,
             separator_before: false,
         },
         menu_ipc::MenuItemSpec {
             id: BACKGROUND_ACRYLIC,
             label: "Acrylic bac&kground".to_owned(),
+            description: "Use a tinted frosted-glass taskbar background. Requires Transparency effects enabled in Settings > Personalization > Colors."
+                .to_owned(),
             checked: background_mode == BackgroundMode::Acrylic,
             separator_before: false,
         },
         menu_ipc::MenuItemSpec {
             id: BACKGROUND_OPACITY,
             label: format!("Acrylic &opacity: {background_opacity}%"),
+            description: "Cycle the Acrylic tint opacity through 20%, 40%, 60%, and 80%.".to_owned(),
             checked: false,
             separator_before: false,
         },
         menu_ipc::MenuItemSpec {
             id: STARTUP,
             label: "Run at &sign-in".to_owned(),
+            description: "Start TransparentBar automatically when you sign in to Windows.".to_owned(),
             checked: enabled,
             separator_before: true,
         },
         menu_ipc::MenuItemSpec {
             id: AUTO_UPDATE,
             label: "Check updates at &launch".to_owned(),
+            description: "Check GitHub Releases for updates when TransparentBar starts.".to_owned(),
             checked: auto_update,
             separator_before: false,
         },
         menu_ipc::MenuItemSpec {
             id: UPDATE,
             label: update_label,
+            description: update_description.to_owned(),
             checked: false,
             separator_before: true,
         },
         menu_ipc::MenuItemSpec {
             id: ABOUT,
             label: "&About / license".to_owned(),
+            description: "Show version, license, and project links.".to_owned(),
             checked: false,
             separator_before: false,
         },
         menu_ipc::MenuItemSpec {
             id: SUPPORT,
             label: "&Buy me a coffee".to_owned(),
+            description: "Open the optional support page in your default browser.".to_owned(),
             checked: false,
             separator_before: false,
         },
         menu_ipc::MenuItemSpec {
             id: EXIT,
             label: "E&xit".to_owned(),
+            description: "Restore the saved taskbar appearance and close TransparentBar.".to_owned(),
             checked: false,
             separator_before: false,
         },
     ])
+}
+
+const MENU_HELP_MAX_WIDTH: i32 = 360;
+const MENU_HELP_GAP: i32 = 8;
+
+struct MenuHelpEntry {
+    id: usize,
+    position: u32,
+    description: String,
+}
+
+struct MenuHelpState {
+    owner: HWND,
+    tooltip: HWND,
+    entries: Vec<MenuHelpEntry>,
+    active_id: Option<usize>,
+}
+
+thread_local! {
+    static MENU_HELP: RefCell<Option<MenuHelpState>> = const { RefCell::new(None) };
+}
+
+struct MenuHelpGuard;
+
+impl MenuHelpGuard {
+    fn install(owner: HWND, items: &[menu_ipc::MenuItemSpec]) -> Option<Self> {
+        let state = unsafe { MenuHelpState::create(owner, items) }?;
+        MENU_HELP.with(|cell| *cell.borrow_mut() = Some(state));
+        Some(Self)
+    }
+}
+
+impl Drop for MenuHelpGuard {
+    fn drop(&mut self) {
+        MENU_HELP.with(|cell| {
+            if let Some(mut state) = cell.borrow_mut().take() {
+                unsafe {
+                    state.hide();
+                    let _ = DestroyWindow(state.tooltip);
+                }
+            }
+        });
+    }
+}
+
+fn menu_tool_info(owner: HWND) -> TTTOOLINFOW {
+    TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_TRACK | TTF_ABSOLUTE,
+        hwnd: owner,
+        uId: 1,
+        ..Default::default()
+    }
+}
+
+fn menu_help_point(x: i32, y: i32) -> LPARAM {
+    LPARAM((((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as isize)
+}
+
+unsafe fn menu_help_position(anchor: RECT, width: i32, height: i32) -> (i32, i32) {
+    let anchor_height = (anchor.bottom - anchor.top).max(0);
+    let anchor_center = anchor.top + anchor_height / 2;
+    let mut x = anchor.right.saturating_add(MENU_HELP_GAP);
+    let mut y = anchor_center.saturating_sub(height / 2);
+    let monitor = MonitorFromPoint(
+        POINT {
+            x: anchor.left,
+            y: anchor.top,
+        },
+        MONITOR_DEFAULTTONEAREST,
+    );
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut info).as_bool() {
+        let work = info.rcWork;
+        if work.right > work.left && work.bottom > work.top {
+            if x.saturating_add(width) > work.right - MENU_HELP_GAP {
+                x = anchor.left.saturating_sub(width + MENU_HELP_GAP);
+            }
+            let min_x = work.left + MENU_HELP_GAP;
+            let max_x = (work.right - width - MENU_HELP_GAP).max(min_x);
+            let min_y = work.top + MENU_HELP_GAP;
+            let max_y = (work.bottom - height - MENU_HELP_GAP).max(min_y);
+            x = x.clamp(min_x, max_x);
+            y = y.clamp(min_y, max_y);
+        }
+    }
+    (x, y)
+}
+
+impl MenuHelpState {
+    unsafe fn create(owner: HWND, items: &[menu_ipc::MenuItemSpec]) -> Option<Self> {
+        static COMMON_CONTROLS: Once = Once::new();
+        COMMON_CONTROLS.call_once(|| unsafe {
+            InitCommonControls();
+        });
+        let mut entries = Vec::new();
+        let mut position = 0u32;
+        for item in items {
+            if item.separator_before {
+                position += 1;
+            }
+            if item.id != 0 && !item.description.trim().is_empty() {
+                entries.push(MenuHelpEntry {
+                    id: item.id,
+                    position,
+                    description: item.description.clone(),
+                });
+            }
+            position += 1;
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let instance = HINSTANCE(GetModuleHandleW(None).ok()?.0);
+        let tooltip = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            TOOLTIPS_CLASSW,
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_POPUP.0 | TTS_NOPREFIX | TTS_ALWAYSTIP | TTS_NOANIMATE | TTS_NOFADE),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            instance,
+            None,
+        )
+        .ok()?;
+        let mut tool_info = menu_tool_info(owner);
+        if SendMessageW(
+            tooltip,
+            TTM_ADDTOOLW,
+            WPARAM(0),
+            LPARAM(&mut tool_info as *mut _ as isize),
+        )
+        .0 == 0
+        {
+            let _ = DestroyWindow(tooltip);
+            return None;
+        }
+        SendMessageW(
+            tooltip,
+            TTM_SETMAXTIPWIDTH,
+            WPARAM(0),
+            LPARAM(MENU_HELP_MAX_WIDTH as isize),
+        );
+        Some(Self {
+            owner,
+            tooltip,
+            entries,
+            active_id: None,
+        })
+    }
+
+    unsafe fn show(&mut self, menu: HMENU, index: usize) {
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        if self.active_id == Some(entry.id) {
+            return;
+        }
+        let id = entry.id;
+        let position = entry.position;
+        let mut text = wide(std::ffi::OsStr::new(&entry.description));
+        let mut tool_info = menu_tool_info(self.owner);
+        tool_info.lpszText = PWSTR(text.as_mut_ptr());
+        SendMessageW(
+            self.tooltip,
+            TTM_UPDATETIPTEXTW,
+            WPARAM(0),
+            LPARAM(&mut tool_info as *mut _ as isize),
+        );
+        let size = SendMessageW(
+            self.tooltip,
+            TTM_GETBUBBLESIZE,
+            WPARAM(0),
+            LPARAM(&mut tool_info as *mut _ as isize),
+        )
+        .0;
+        let width = ((size & 0xffff) as i32).max(1);
+        let height = (((size >> 16) & 0xffff) as i32).max(1);
+        let mut anchor = RECT::default();
+        let mut located = GetMenuItemRect(self.owner, menu, position, &mut anchor).is_ok()
+            && anchor.right > anchor.left;
+        if !located {
+            if let Ok(menu_window) = FindWindowW(w!("#32768"), None) {
+                located = GetMenuItemRect(menu_window, menu, position, &mut anchor).is_ok()
+                    && anchor.right > anchor.left;
+            }
+        }
+        if !located {
+            let mut cursor = POINT::default();
+            if GetCursorPos(&mut cursor).is_ok() {
+                anchor = RECT {
+                    left: cursor.x + 12,
+                    top: cursor.y,
+                    right: cursor.x + 12,
+                    bottom: cursor.y,
+                };
+            }
+        }
+        let (x, y) = menu_help_position(anchor, width, height);
+        SendMessageW(
+            self.tooltip,
+            TTM_TRACKPOSITION,
+            WPARAM(0),
+            menu_help_point(x, y),
+        );
+        SendMessageW(
+            self.tooltip,
+            TTM_TRACKACTIVATE,
+            WPARAM(1),
+            LPARAM(&mut tool_info as *mut _ as isize),
+        );
+        self.active_id = Some(id);
+    }
+
+    unsafe fn hide(&mut self) {
+        if self.active_id.take().is_some() {
+            let mut tool_info = menu_tool_info(self.owner);
+            SendMessageW(
+                self.tooltip,
+                TTM_TRACKACTIVATE,
+                WPARAM(0),
+                LPARAM(&mut tool_info as *mut _ as isize),
+            );
+        }
+    }
+}
+
+unsafe fn handle_menu_select(wp: WPARAM, lp: LPARAM) {
+    let raw = wp.0 as u32;
+    let item = (raw & 0xffff) as usize;
+    let flags = raw >> 16;
+    let menu = HMENU(lp.0 as *mut c_void);
+    MENU_HELP.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if menu.0.is_null()
+            || item == 0xffff
+            || flags == 0xffff
+            || (flags & MF_POPUP.0) != 0
+            || (flags & MF_SEPARATOR.0) != 0
+        {
+            state.hide();
+            return;
+        }
+        if let Some(index) = state.entries.iter().position(|entry| entry.id == item) {
+            state.show(menu, index);
+        } else {
+            state.hide();
+        }
+    });
 }
 
 fn menu(hwnd: HWND, point: POINT) -> Result<usize> {
@@ -1177,45 +1476,48 @@ fn menu(hwnd: HWND, point: POINT) -> Result<usize> {
     let items = build_menu_items()?;
     unsafe {
         let popup = CreatePopupMenu()?;
-        let result = (|| {
-            let check = |on| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
-            for item in &items {
-                if item.separator_before {
-                    AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+        let result = {
+            let _menu_help = MenuHelpGuard::install(hwnd, &items);
+            (|| {
+                let check = |on| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
+                for item in &items {
+                    if item.separator_before {
+                        AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+                    }
+                    let label = wide(std::ffi::OsStr::new(&item.label));
+                    let flags = if matches!(
+                        item.id,
+                        PAUSE_TRANSPARENCY
+                            | SOLID_MAXIMIZED
+                            | CONNECTOR
+                            | BACKGROUND_TRANSPARENT
+                            | BACKGROUND_BLUR
+                            | BACKGROUND_ACRYLIC
+                            | STARTUP
+                            | AUTO_UPDATE
+                    ) {
+                        check(item.checked)
+                    } else {
+                        MF_STRING
+                    };
+                    AppendMenuW(popup, flags, item.id, PCWSTR(label.as_ptr()))?;
                 }
-                let label = wide(std::ffi::OsStr::new(&item.label));
-                let flags = if matches!(
-                    item.id,
-                    PAUSE_TRANSPARENCY
-                        | SOLID_MAXIMIZED
-                        | CONNECTOR
-                        | BACKGROUND_TRANSPARENT
-                        | BACKGROUND_BLUR
-                        | BACKGROUND_ACRYLIC
-                        | STARTUP
-                        | AUTO_UPDATE
-                ) {
-                    check(item.checked)
-                } else {
-                    MF_STRING
-                };
-                AppendMenuW(popup, flags, item.id, PCWSTR(label.as_ptr()))?;
-            }
-            let _ = SetForegroundWindow(hwnd);
-            // TPM_RETURNCMD returns the clicked ID directly without dispatching spoofable WM_COMMAND messages.
-            let selected = TrackPopupMenu(
-                popup,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
-                0,
-                hwnd,
-                None,
-            )
-            .0;
-            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            Ok(selected as usize)
-        })();
+                let _ = SetForegroundWindow(hwnd);
+                // TPM_RETURNCMD returns the clicked ID directly without dispatching spoofable WM_COMMAND messages.
+                let selected = TrackPopupMenu(
+                    popup,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    point.x,
+                    point.y,
+                    0,
+                    hwnd,
+                    None,
+                )
+                .0;
+                let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                Ok(selected as usize)
+            })()
+        };
         DestroyMenu(popup)?;
         result
     }
@@ -1559,6 +1861,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 let _ = DISPLAY_REFRESH_STEPS.fetch_max(1, Ordering::AcqRel);
             }
             SetTimer(hwnd, REFRESH_TIMER_ID, 500, None);
+            LRESULT(0)
+        }
+        WM_MENUSELECT => {
+            handle_menu_select(wp, lp);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -2740,7 +3046,20 @@ mod tests {
         for item in &items {
             assert!(is_valid_menu_command(item.id), "invalid id {}", item.id);
             assert!(!seen.contains(&item.id), "duplicate id {}", item.id);
+            assert!(
+                !item.description.trim().is_empty(),
+                "missing hover description for {}",
+                item.label
+            );
             seen.push(item.id);
+        }
+        for id in [BACKGROUND_BLUR, BACKGROUND_ACRYLIC] {
+            let item = items.iter().find(|item| item.id == id).unwrap();
+            assert!(
+                item.description.contains("Transparency effects"),
+                "glass mode help must mention Transparency effects: {}",
+                item.description
+            );
         }
         assert!(!is_valid_menu_command(0));
         assert!(!is_valid_menu_command(999));

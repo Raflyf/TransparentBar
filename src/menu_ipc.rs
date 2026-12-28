@@ -39,6 +39,7 @@ const DRAIN_TIMEOUT_MS: u32 = 500;
 pub struct MenuItemSpec {
     pub id: usize,
     pub label: String,
+    pub description: String,
     pub checked: bool,
     pub separator_before: bool,
 }
@@ -527,18 +528,21 @@ mod tests {
             MenuItemSpec {
                 id: 12,
                 label: "Paus&e transparency".into(),
+                description: String::new(),
                 checked: true,
                 separator_before: false,
             },
             MenuItemSpec {
                 id: 11,
                 label: "Solid on &maximized window".into(),
+                description: String::new(),
                 checked: false,
                 separator_before: true,
             },
             MenuItemSpec {
                 id: 0,
                 label: "Ignored zero".into(),
+                description: String::new(),
                 checked: false,
                 separator_before: false,
             },
@@ -583,6 +587,7 @@ mod tests {
                 IpcRequest::List => format_menu_response(&[MenuItemSpec {
                     id: 11,
                     label: "Solid on &maximized window".into(),
+                    description: String::new(),
                     checked: true,
                     separator_before: false,
                 }]),
