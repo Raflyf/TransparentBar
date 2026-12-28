@@ -57,7 +57,41 @@ fn compile_resource(compiler: &Path, rc_file: &str, out_res: &Path) {
     );
 }
 
+fn build_id() -> String {
+    if let Ok(output) = Command::new("git")
+        .args(["rev-parse", "--short=8", "HEAD"])
+        .output()
+    {
+        if output.status.success() {
+            let id = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .to_ascii_lowercase();
+            if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return id;
+            }
+        }
+    }
+    "local".to_owned()
+}
+
+fn watch_git_head() {
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/packed-refs");
+    let Ok(head) = fs::read_to_string(".git/HEAD") else {
+        return;
+    };
+    let Some(reference) = head.trim().strip_prefix("ref:") else {
+        return;
+    };
+    let reference = Path::new(".git").join(reference.trim());
+    if reference.exists() {
+        println!("cargo:rerun-if-changed={}", reference.display());
+    }
+}
+
 fn main() {
+    println!("cargo:rustc-env=TRANSPARENTBAR_BUILD_ID={}", build_id());
+    watch_git_head();
     println!("cargo:rerun-if-changed=assets/transparentbar.ico");
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/app.manifest");

@@ -20,7 +20,13 @@ use windows::{
 };
 
 #[allow(dead_code)]
-pub const BRIDGE_FILE: &str = concat!("transparentbar_bridge-", env!("CARGO_PKG_VERSION"), ".dll");
+pub const BRIDGE_FILE: &str = concat!(
+    "transparentbar_bridge-",
+    env!("CARGO_PKG_VERSION"),
+    "-",
+    env!("TRANSPARENTBAR_BUILD_ID"),
+    ".dll"
+);
 pub const BRIDGE_CLSID: GUID = GUID::from_u128(0x54cd5c4a_0d6d_4ef0_9c4b_94e2828d2351);
 const STATUS_MAGIC: u32 = 0x54425232;
 pub const SESSION_TOKEN_HEX_LEN: usize = 32;

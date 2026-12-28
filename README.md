@@ -94,11 +94,11 @@ Browse [all releases](https://github.com/Raflyf/transparentbar/releases) for ear
 | **Buy me a coffee** | Open the optional support page in your default browser |
 | **Exit** | Restore the saved appearance and exit |
 
-Hover any tray item to see a short popup description of what it does. The **Blur background** and **Acrylic background** descriptions also remind you that Windows **Transparency effects** must be enabled in `Settings > Personalization > Colors`.
+Hover any tray item to see a short popup description of what it does. Popup descriptions follow the Windows dark or light theme and stay inside the active monitor work area, flipping to the left of the menu near a screen edge instead of being clipped. The **Blur background** and **Acrylic background** descriptions also remind you that Windows **Transparency effects** must be enabled in `Settings > Personalization > Colors`.
 
 The tray menu uses English labels, supports keyboard navigation, and adapts to the Windows system dark or light theme. Opening the application again opens the existing instance's menu.
 
-For portable use, keep the executable and its versioned bridge DLL together. If you move the folder after enabling startup, disable and re-enable startup from the new location.
+For portable use, keep the executable and its build-specific bridge DLL together. If you move the folder after enabling startup, disable and re-enable startup from the new location.
 
 The connector currently supports the primary and secondary bottom-docked taskbars independently across multi-monitor setups with auto-hide off, sitting directly behind each transparent taskbar so icons stay crisp on top. It samples a thin visible screen band above its own overlay, weights four rows toward the visible edge, and smooths nearby columns to reduce text noise. It is a softened approximation of that edge, not a capture of the entire application. Pixels stay in memory and are never saved or uploaded.
 The connector sizes itself from the monitor DPI of each taskbar, caps its height at 55% of a thin taskbar, and supports monitors up to 8192 px wide; the process runs per-monitor DPI aware, so its geometry and screen sampling stay in the same device pixels at any display scaling.
@@ -126,7 +126,7 @@ See [Code signing policy](#code-signing-policy) for planned release signing via 
 
 Choose **Exit** to restore the saved taskbar appearance before closing. The XAML bridge also watches for the host process to exit. If Windows rejects restoration, the application reports an error rather than discarding the saved state.
 
-Windows keeps the XAML bridge loaded in Explorer for the remainder of that Explorer session. A versioned DLL allows application updates without overwriting the loaded image. TransparentBar does not replace Windows system files.
+Windows keeps the XAML bridge loaded in Explorer for the remainder of that Explorer session. Each build ships a uniquely named, build-specific bridge DLL (version plus short Git commit ID), so installing or extracting a newer build never overwrites the bridge image Explorer already has mapped; stale bridge files are removed on the next launch. TransparentBar does not replace Windows system files.
 
 </details>
 
@@ -160,7 +160,7 @@ cargo build --release --locked
 .\build.ps1 -SkipBuild
 ```
 
-The portable package is created in `dist\TransparentBar-windows-x64-v<version>.zip`. To build the MSI installer locally, install WiX v5 (`dotnet tool install --global wix --version 5.0.2` plus the UI and Util extensions) and compile [setup.wxs](https://github.com/Raflyf/transparentbar/blob/main/setup.wxs). GitHub Actions builds both release packages; version tags publish them to Releases.
+The portable package is created in `dist\TransparentBar-windows-x64-v<version>.zip`. To build the MSI installer locally, install WiX v5 (`dotnet tool install --global wix --version 5.0.2` plus the UI and Util extensions) and run `.\build-msi.ps1` after `build.ps1`; it derives the build-specific bridge filename and component GUID from the current Git commit and compiles [setup.wxs](https://github.com/Raflyf/transparentbar/blob/main/setup.wxs). GitHub Actions builds both release packages; version tags publish them to Releases.
 
 GNU toolchain builds are available for development, but the release pipeline uses MSVC to embed Windows executable resources.
 

@@ -25,6 +25,8 @@
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <Property Id="MSIFASTINSTALL" Value="7" />
     <Property Id="REBOOT" Value="ReallySuppress" />
+    <!-- Normal installs must replace equal-version CI rebuilds, not only older files. -->
+    <Property Id="REINSTALLMODE" Value="emus" />
 
     <util:CloseApplication Id="CloseTransparentBar"
                            Target="transparentbar.exe"
@@ -89,10 +91,10 @@
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
         <RemoveFolder Id="RemoveLocalProgramsFolder" Directory="LocalProgramsFolder" On="uninstall" />
       </Component>
-      <!-- Windows Installer removes this component on uninstall and schedules reboot deletion via MoveFileEx if Explorer still holds the DLL mapped. -->
-      <Component Id="BridgeDllComponent" Directory="INSTALLFOLDER" Guid="$(var.BridgeGuid)">
-        <RegistryValue Root="HKCU" Key="Software\TransparentBar\Installer" Name="BridgeDll" Type="string" Value="$(var.Version)" KeyPath="yes" />
-        <File Id="BridgeDll" Source="dist\TransparentBar\transparentbar_bridge-$(var.Version).dll" />
+      <!-- Each build gets a unique bridge filename and component GUID. NeverOverwrite skips repair while Explorer still maps that exact file; new builds install a new filename. -->
+      <Component Id="BridgeDllComponent" Directory="INSTALLFOLDER" Guid="$(var.BridgeGuid)" NeverOverwrite="yes">
+        <RegistryValue Root="HKCU" Key="Software\TransparentBar\Installer" Name="BridgeDll" Type="string" Value="$(var.Version)" />
+        <File Id="BridgeDll" Source="dist\TransparentBar\$(var.BridgeFile)" KeyPath="yes" />
       </Component>
       <Component Id="LicenseComponent" Directory="INSTALLFOLDER" Guid="2794230B-9082-4BC7-83A9-A5008FC504A6">
         <RegistryValue Root="HKCU" Key="Software\TransparentBar\Installer" Name="License" Type="string" Value="1" KeyPath="yes" />

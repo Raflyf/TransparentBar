@@ -46,10 +46,10 @@ use windows::{
         UI::{
             Accessibility::*,
             Controls::{
-                InitCommonControls, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK, TTM_ADDTOOLW,
-                TTM_GETBUBBLESIZE, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
-                TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOANIMATE, TTS_NOFADE, TTS_NOPREFIX,
-                TTTOOLINFOW,
+                InitCommonControls, SetWindowTheme, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK,
+                TTM_ADDTOOLW, TTM_GETBUBBLESIZE, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
+                TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOANIMATE, TTS_NOFADE,
+                TTS_NOPREFIX, TTTOOLINFOW,
             },
             Shell::*,
             WindowsAndMessaging::*,
@@ -1269,11 +1269,27 @@ fn menu_help_point(x: i32, y: i32) -> LPARAM {
     LPARAM((((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as isize)
 }
 
-unsafe fn menu_help_position(anchor: RECT, width: i32, height: i32) -> (i32, i32) {
+fn menu_help_position_in(anchor: RECT, width: i32, height: i32, work: RECT) -> (i32, i32) {
     let anchor_height = (anchor.bottom - anchor.top).max(0);
     let anchor_center = anchor.top + anchor_height / 2;
     let mut x = anchor.right.saturating_add(MENU_HELP_GAP);
     let mut y = anchor_center.saturating_sub(height / 2);
+    if work.right > work.left && work.bottom > work.top {
+        if x.saturating_add(width) > work.right - MENU_HELP_GAP {
+            x = anchor.left.saturating_sub(width + MENU_HELP_GAP);
+        }
+        let min_x = work.left + MENU_HELP_GAP;
+        let max_x = (work.right - width - MENU_HELP_GAP).max(min_x);
+        let min_y = work.top + MENU_HELP_GAP;
+        let max_y = (work.bottom - height - MENU_HELP_GAP).max(min_y);
+        x = x.clamp(min_x, max_x);
+        y = y.clamp(min_y, max_y);
+    }
+    (x, y)
+}
+
+unsafe fn menu_help_position(anchor: RECT, width: i32, height: i32) -> (i32, i32) {
+    let mut work = RECT::default();
     let monitor = MonitorFromPoint(
         POINT {
             x: anchor.left,
@@ -1286,20 +1302,9 @@ unsafe fn menu_help_position(anchor: RECT, width: i32, height: i32) -> (i32, i32
         ..Default::default()
     };
     if GetMonitorInfoW(monitor, &mut info).as_bool() {
-        let work = info.rcWork;
-        if work.right > work.left && work.bottom > work.top {
-            if x.saturating_add(width) > work.right - MENU_HELP_GAP {
-                x = anchor.left.saturating_sub(width + MENU_HELP_GAP);
-            }
-            let min_x = work.left + MENU_HELP_GAP;
-            let max_x = (work.right - width - MENU_HELP_GAP).max(min_x);
-            let min_y = work.top + MENU_HELP_GAP;
-            let max_y = (work.bottom - height - MENU_HELP_GAP).max(min_y);
-            x = x.clamp(min_x, max_x);
-            y = y.clamp(min_y, max_y);
-        }
+        work = info.rcWork;
     }
-    (x, y)
+    menu_help_position_in(anchor, width, height, work)
 }
 
 impl MenuHelpState {
@@ -1360,6 +1365,9 @@ impl MenuHelpState {
             WPARAM(0),
             LPARAM(MENU_HELP_MAX_WIDTH as isize),
         );
+        if !system_uses_light_theme() {
+            let _ = SetWindowTheme(tooltip, w!("DarkMode_Explorer"), PCWSTR::null());
+        }
         Some(Self {
             owner,
             tooltip,
@@ -1386,15 +1394,6 @@ impl MenuHelpState {
             WPARAM(0),
             LPARAM(&mut tool_info as *mut _ as isize),
         );
-        let size = SendMessageW(
-            self.tooltip,
-            TTM_GETBUBBLESIZE,
-            WPARAM(0),
-            LPARAM(&mut tool_info as *mut _ as isize),
-        )
-        .0;
-        let width = ((size & 0xffff) as i32).max(1);
-        let height = (((size >> 16) & 0xffff) as i32).max(1);
         let mut anchor = RECT::default();
         let mut located = GetMenuItemRect(self.owner, menu, position, &mut anchor).is_ok()
             && anchor.right > anchor.left;
@@ -1415,18 +1414,46 @@ impl MenuHelpState {
                 };
             }
         }
-        let (x, y) = menu_help_position(anchor, width, height);
+        // Tooltips only lay out their wrapped text after activation, so TTM_GETBUBBLESIZE
+        // returns stale small metrics before TTM_TRACKACTIVATE. Activate first, then measure
+        // the real window rect and move it inside the monitor work area.
         SendMessageW(
             self.tooltip,
             TTM_TRACKPOSITION,
             WPARAM(0),
-            menu_help_point(x, y),
+            menu_help_point(anchor.right.saturating_add(MENU_HELP_GAP), anchor.top),
         );
         SendMessageW(
             self.tooltip,
             TTM_TRACKACTIVATE,
             WPARAM(1),
             LPARAM(&mut tool_info as *mut _ as isize),
+        );
+        let mut actual = RECT::default();
+        let (width, height) = if GetWindowRect(self.tooltip, &mut actual).is_ok()
+            && actual.right > actual.left
+            && actual.bottom > actual.top
+        {
+            (actual.right - actual.left, actual.bottom - actual.top)
+        } else {
+            let size = SendMessageW(
+                self.tooltip,
+                TTM_GETBUBBLESIZE,
+                WPARAM(0),
+                LPARAM(&mut tool_info as *mut _ as isize),
+            )
+            .0;
+            (
+                ((size & 0xffff) as i32).max(1),
+                (((size >> 16) & 0xffff) as i32).max(1),
+            )
+        };
+        let (x, y) = menu_help_position(anchor, width, height);
+        SendMessageW(
+            self.tooltip,
+            TTM_TRACKPOSITION,
+            WPARAM(0),
+            menu_help_point(x, y),
         );
         self.active_id = Some(id);
     }
@@ -1953,8 +1980,11 @@ fn cleanup_stale_bridges_in(dir: &std::path::Path) {
         let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        let is_bridge_artifact = name.starts_with("transparentbar_bridge-")
-            && (name.ends_with(".dll") || name.ends_with(".dll.old"));
+        let lower = name.to_ascii_lowercase();
+        let is_bridge_artifact = (lower.starts_with("transparentbar_bridge-")
+            && (lower.ends_with(".dll") || lower.ends_with(".dll.old")))
+            || lower == "transparentbar_bridge.dll"
+            || lower == "transparentbar_bridge.dll.old";
         if is_bridge_artifact && !name.eq_ignore_ascii_case(BRIDGE_FILE) {
             let _ = std::fs::remove_file(path);
         }
@@ -2987,14 +3017,25 @@ mod tests {
         let current = root.join(BRIDGE_FILE);
         let old_dll = root.join("transparentbar_bridge-0.2.4.dll");
         let old_bak = root.join("transparentbar_bridge-0.2.4.dll.old");
+        let legacy_dll = root.join("transparentbar_bridge.dll");
+        let legacy_bak = root.join("transparentbar_bridge.dll.old");
         let unrelated = root.join("README.md");
-        for file in [&current, &old_dll, &old_bak, &unrelated] {
+        for file in [
+            &current,
+            &old_dll,
+            &old_bak,
+            &legacy_dll,
+            &legacy_bak,
+            &unrelated,
+        ] {
             std::fs::write(file, b"x").unwrap();
         }
         cleanup_stale_bridges_in(&root);
         assert!(current.exists());
         assert!(!old_dll.exists());
         assert!(!old_bak.exists());
+        assert!(!legacy_dll.exists());
+        assert!(!legacy_bak.exists());
         assert!(unrelated.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3036,6 +3077,46 @@ mod tests {
             taskbar_timer_interval(true, false, connector::ConnectorState::Active),
             Some(CONNECTOR_FAST_MS)
         );
+    }
+
+    #[test]
+    fn menu_help_position_flips_and_clamps_inside_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let anchor = RECT {
+            left: 1500,
+            top: 500,
+            right: 1800,
+            bottom: 530,
+        };
+        let (x, y) = menu_help_position_in(anchor, 459, 45, work);
+        assert!(x + 459 <= work.right - MENU_HELP_GAP, "right overflow: {x}");
+        assert!(x >= work.left + MENU_HELP_GAP);
+        assert_eq!(x, anchor.left - 459 - MENU_HELP_GAP);
+        assert_eq!(y, 500 + 15 - 22);
+
+        let bottom_anchor = RECT {
+            left: 200,
+            top: 1000,
+            right: 500,
+            bottom: 1030,
+        };
+        let (_, y) = menu_help_position_in(bottom_anchor, 300, 60, work);
+        assert!(y + 60 <= work.bottom - MENU_HELP_GAP);
+        assert!(y >= work.top + MENU_HELP_GAP);
+
+        let off_left_anchor = RECT {
+            left: -400,
+            top: 100,
+            right: -380,
+            bottom: 130,
+        };
+        let (x, _) = menu_help_position_in(off_left_anchor, 400, 40, work);
+        assert_eq!(x, work.left + MENU_HELP_GAP);
     }
 
     #[test]
