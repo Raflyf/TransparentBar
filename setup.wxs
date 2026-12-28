@@ -29,8 +29,13 @@
     <util:CloseApplication Id="CloseTransparentBar"
                            Target="transparentbar.exe"
                            CloseMessage="yes"
-                           Timeout="2"
+                           Timeout="10"
                            RebootPrompt="no" />
+
+    <!-- Run before InstallValidate so the running instance is closed gracefully before FilesInUse checks. -->
+    <InstallExecuteSequence>
+      <Custom Action="override Wix4CloseApplications_X64" Before="InstallValidate" />
+    </InstallExecuteSequence>
 
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch TransparentBar" />

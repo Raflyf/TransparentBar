@@ -38,7 +38,7 @@ Your wallpaper stays visible behind pinned apps and system controls. This framed
 ## Features
 
 - **Transparent taskbar.** The default clear background without blur or color effects.
-- **Blur and Acrylic backgrounds.** Optional frosted-glass taskbar modes that keep native icons and controls untouched. **Blur** uses an untinted clear frosted backdrop; **Acrylic** adds a theme-aware tint with four adjustable opacity presets (20%, 40%, 60%, 80%). On Windows 11 both use the native XAML `AcrylicBrush` (Backdrop source) applied only to `BackgroundFill`; on legacy Windows 10 taskbars they use native accent blur/acrylic states. Fully transparent mode remains the default, and the connector strip pauses automatically while Blur or Acrylic is active.
+- **Blur and Acrylic backgrounds.** Optional frosted-glass taskbar modes that keep native icons and controls untouched. **Blur** uses an untinted clear frosted backdrop; **Acrylic** adds a theme-aware tint with four adjustable opacity presets (20%, 40%, 60%, 80%). On Windows 11 both use the native XAML `AcrylicBrush` (Backdrop source) applied only to `BackgroundFill`; on legacy Windows 10 taskbars they use native accent blur/acrylic states. **Blur and Acrylic require Windows transparency effects to be enabled** (`Settings > Personalization > Colors > Transparency effects`); when that setting is off, Windows falls back to a solid, non-blurred taskbar surface. Fully transparent mode remains the default and works independently of that setting, and the connector strip pauses automatically while Blur or Acrylic is active.
 - **Solid on maximized window.** Optional mode (off by default) that automatically restores the normal solid Windows taskbar on each monitor that currently has a maximized application window, keeping other monitors transparent and restoring transparency when minimized, unmaximized, or closed. Hides the connector strip on solid monitors.
 - **Pause transparency.** Temporarily return the taskbar to solid Windows appearance and stop connector polling/hooks without exiting.
 - **Maximized-window connector.** An optional soft gradient strip follows the visible bottom edge of a maximized window, preserving different colors across its width and updating as content scrolls. Toggle it on or off from the tray menu. Fullscreen windows hide the strip.
@@ -68,7 +68,7 @@ These are displayed values at capture time, not a benchmark or an upper limit. C
 | [Windows installer](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-setup-v0.3.0.msi) | Start Menu integration and a standard uninstall entry |
 | [Portable ZIP](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-windows-x64-v0.3.0.zip) | Running without installation |
 
-**Requires Windows 10 or Windows 11 on an x64 PC.** No administrator access is required for normal use. ARM64 is not supported.
+**Requires Windows 10 or Windows 11 on an x64 PC.** No administrator access is required for normal use. ARM64 is not supported. **Blur and Acrylic also require `Settings > Personalization > Colors > Transparency effects` to be turned on**; without it Windows renders a solid, non-blurred taskbar (including when Battery saver turns off transparency effects). Transparent mode does not require this setting.
 
 Browse [all releases](https://github.com/Raflyf/transparentbar/releases) for earlier versions and release notes. Development builds are available in [GitHub Actions](https://github.com/Raflyf/transparentbar/actions). See [Code signing policy](#code-signing-policy) and [Privacy policy](#privacy-policy) for release verification and network behavior details.
 
@@ -106,7 +106,7 @@ Unsupported taskbar placements, Show Desktop, and per-monitor fullscreen windows
 
 TransparentBar detects the taskbar implementation rather than relying on a fixed Windows build number. It includes separate paths for legacy and XAML taskbars, with UI-thread handling for XAML windows.
 
-Blur and Acrylic use the native backdrop effect rendered by Windows Explorer and DWM, so the host process does not add a render thread or graphics pipeline. Stock Windows XAML provides a single native frosted backdrop brush (no independent blur-radius control); Blur selects an untinted version while Acrylic applies the theme-aware tint and opacity preset. On Windows 11 the bridge swaps only the `BackgroundFill` brush and restores the original brush on mode change, pause, solid-on-maximize, and exit. If **Transparency effects** is disabled in Windows Settings or the session has no DWM composition, Windows falls back to an opaque or non-blurred surface; use **Transparent background** in that environment. The legacy Windows 10 path maps Blur and Acrylic to native accent policies.
+Blur and Acrylic use the native backdrop effect rendered by Windows Explorer and DWM, so the host process does not add a render thread or graphics pipeline. Stock Windows XAML provides a single native frosted backdrop brush (no independent blur-radius control); Blur selects an untinted version while Acrylic applies the theme-aware tint and opacity preset. On Windows 11 the bridge swaps only the `BackgroundFill` brush and restores the original brush on mode change, pause, solid-on-maximize, and exit. **Blur and Acrylic require `Settings > Personalization > Colors > Transparency effects` to be enabled.** When transparency effects are off (or Battery saver disables them) or the session has no DWM composition, Windows' XAML `AcrylicBrush` falls back to a solid, non-blurred color; use **Transparent background** if you want the clear taskbar in that environment. The legacy Windows 10 path maps Blur and Acrylic to native accent policies.
 
 This is an **early release**. Windows updates can change taskbar behavior; compatibility with every Windows build or third-party shell is not guaranteed. Multi-monitor behavior needs validation on the Windows version you use. If a taskbar update breaks transparency, please [report the issue](https://github.com/Raflyf/transparentbar/issues/new).
 
@@ -132,6 +132,7 @@ Windows keeps the XAML bridge loaded in Explorer for the remainder of that Explo
 
 If transparency does not activate, include the following in an [issue](https://github.com/Raflyf/transparentbar/issues/new):
 
+- For Blur or Acrylic, confirm `Settings > Personalization > Colors > Transparency effects` is turned on. When it is off (or Battery saver disables transparency effects), Windows falls back to a solid, non-blurred taskbar even when a glass mode is selected; **Transparent background** still works.
 - TransparentBar version and whether you used the installer or portable package.
 - Windows version and build number from `winver`.
 - The complete error message or a screenshot.

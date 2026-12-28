@@ -1497,6 +1497,7 @@ fn command(hwnd: HWND, id: usize) -> Result<bool> {
                 None,
                 w!("TransparentBar 0.3.0
 Native Rust, Windows 10 and 11 x64.
+Blur/Acrylic require Transparency effects enabled in Settings > Personalization > Colors.
 Copyright 2026 Rafly Firmansyah.
 MIT License; may be redistributed under license terms. No warranty.
 Source: github.com/Raflyf/TransparentBar
