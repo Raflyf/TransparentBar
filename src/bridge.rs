@@ -147,16 +147,99 @@ use std::{
     },
 };
 use windows::{
-    core::{implement, AgileReference, Error, Interface, Result, BSTR, GUID, PCWSTR},
+    core::{implement, AgileReference, Error, Interface, Result, BSTR, GUID, HSTRING, PCWSTR},
     System::{DispatcherQueue, DispatcherQueueHandler},
     Win32::{
         Foundation::*,
         Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
-        System::{Com::*, Ole::*, Threading::*},
+        System::{Com::*, Ole::*, Threading::*, WinRT::RoGetActivationFactory},
         UI::WindowsAndMessaging::{GetAncestor, IsWindow, GA_ROOT},
     },
     UI::Core::{CoreDispatcher, CoreDispatcherPriority, DispatchedHandler},
 };
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UiColor {
+    a: u8,
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+#[repr(transparent)]
+#[derive(Clone)]
+struct IShape(IUnknown);
+unsafe impl windows::core::Interface for IShape {
+    type Vtable = IShape_Vtbl;
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x786f2b75_9aa0_454d_ae06_a2466e37c832);
+}
+#[repr(C)]
+struct IShape_Vtbl {
+    base: windows::core::IInspectable_Vtbl,
+    get_Fill: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    put_Fill: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+}
+
+#[repr(transparent)]
+#[derive(Clone)]
+struct IBrush(IUnknown);
+unsafe impl windows::core::Interface for IBrush {
+    type Vtable = IBrush_Vtbl;
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x8806a321_1e06_422c_a1cc_01696559e021);
+}
+#[repr(C)]
+struct IBrush_Vtbl {
+    base: windows::core::IInspectable_Vtbl,
+    get_Opacity: unsafe extern "system" fn(*mut c_void, *mut f64) -> HRESULT,
+    put_Opacity: unsafe extern "system" fn(*mut c_void, f64) -> HRESULT,
+}
+
+#[repr(transparent)]
+#[derive(Clone)]
+struct IAcrylicBrushFactory(IUnknown);
+unsafe impl windows::core::Interface for IAcrylicBrushFactory {
+    type Vtable = IAcrylicBrushFactory_Vtbl;
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x81a32568_f6cc_4013_8363_928ae23b7a61);
+}
+#[repr(C)]
+struct IAcrylicBrushFactory_Vtbl {
+    base: windows::core::IInspectable_Vtbl,
+    CreateInstance: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT,
+}
+
+#[repr(transparent)]
+#[derive(Clone)]
+struct IAcrylicBrush(IUnknown);
+unsafe impl windows::core::Interface for IAcrylicBrush {
+    type Vtable = IAcrylicBrush_Vtbl;
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x79bbcf4e_cd66_4f1b_a8b6_cd6d2977c18d);
+}
+#[repr(C)]
+struct IAcrylicBrush_Vtbl {
+    base: windows::core::IInspectable_Vtbl,
+    get_BackgroundSource: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    put_BackgroundSource: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    get_TintColor: unsafe extern "system" fn(*mut c_void, *mut UiColor) -> HRESULT,
+    put_TintColor: unsafe extern "system" fn(*mut c_void, UiColor) -> HRESULT,
+    get_TintOpacity: unsafe extern "system" fn(*mut c_void, *mut f64) -> HRESULT,
+    put_TintOpacity: unsafe extern "system" fn(*mut c_void, f64) -> HRESULT,
+    get_TintTransitionDuration: unsafe extern "system" fn(*mut c_void, *mut i64) -> HRESULT,
+    put_TintTransitionDuration: unsafe extern "system" fn(*mut c_void, i64) -> HRESULT,
+    get_AlwaysUseFallback: unsafe extern "system" fn(*mut c_void, *mut bool) -> HRESULT,
+    put_AlwaysUseFallback: unsafe extern "system" fn(*mut c_void, bool) -> HRESULT,
+}
+
+const ACRYLIC_BACKGROUND_SOURCE_BACKDROP: i32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ElementRole {
@@ -165,6 +248,39 @@ enum ElementRole {
     TaskbarFrame,
     BackgroundFill,
     BackgroundStroke,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElementLook {
+    Solid,
+    Transparent,
+    Glass {
+        mode: protocol::BackgroundMode,
+        opacity: u8,
+        tint: u32,
+    },
+}
+
+fn element_look(
+    policy: protocol::SolidState,
+    frame_monitor: Option<u64>,
+    fill: bool,
+) -> ElementLook {
+    if should_element_be_solid(policy, frame_monitor) {
+        ElementLook::Solid
+    } else if fill && policy.mode != protocol::BackgroundMode::Transparent {
+        ElementLook::Glass {
+            mode: policy.mode,
+            opacity: if policy.mode == protocol::BackgroundMode::Acrylic {
+                policy.opacity.min(100)
+            } else {
+                0
+            },
+            tint: policy.tint & 0x00ff_ffff,
+        }
+    } else {
+        ElementLook::Transparent
+    }
 }
 
 #[inline]
@@ -227,6 +343,195 @@ fn should_element_be_solid(policy: protocol::SolidState, frame_monitor: Option<u
     }
 }
 
+struct SavedElement {
+    element: IUIElement,
+    opacity: f64,
+    frame: u64,
+    fill: bool,
+    applied: ElementLook,
+    shape: Option<IShape>,
+    original_fill: Option<IUnknown>,
+}
+
+struct LookUpdate {
+    handle: u64,
+    element: IUIElement,
+    shape: Option<IShape>,
+    original_fill: Option<IUnknown>,
+    orig_opacity: f64,
+    applied: ElementLook,
+    target: ElementLook,
+}
+
+enum LookApply {
+    Applied {
+        actual: ElementLook,
+        fallback: Option<String>,
+    },
+    Closed,
+    Failed(Error),
+}
+
+fn restore_original_fill(shape: &IShape, original_fill: Option<&IUnknown>) -> Result<()> {
+    let raw = original_fill.map_or(std::ptr::null_mut(), |brush| brush.as_raw());
+    unsafe { (shape.vtable().put_Fill)(shape.as_raw(), raw).ok() }
+}
+
+fn create_glass_brush(
+    mode: protocol::BackgroundMode,
+    opacity_percent: u8,
+    tint: u32,
+) -> Result<IBrush> {
+    let factory: IAcrylicBrushFactory =
+        unsafe { RoGetActivationFactory(&HSTRING::from("Windows.UI.Xaml.Media.AcrylicBrush"))? };
+    let mut raw = std::ptr::null_mut();
+    unsafe {
+        (factory.vtable().CreateInstance)(
+            factory.as_raw(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut raw,
+        )
+        .ok()?;
+    }
+    if raw.is_null() {
+        return Err(Error::from(E_POINTER));
+    }
+    let instance = unsafe { IUnknown::from_raw(raw) };
+    let acrylic: IAcrylicBrush = instance.cast()?;
+    let fraction = match mode {
+        protocol::BackgroundMode::Acrylic => f64::from(opacity_percent.min(100)) / 100.0,
+        _ => 0.0,
+    };
+    let color = UiColor {
+        a: 255,
+        r: ((tint >> 16) & 0xff) as u8,
+        g: ((tint >> 8) & 0xff) as u8,
+        b: (tint & 0xff) as u8,
+    };
+    unsafe {
+        (acrylic.vtable().put_BackgroundSource)(
+            acrylic.as_raw(),
+            ACRYLIC_BACKGROUND_SOURCE_BACKDROP,
+        )
+        .ok()?;
+        (acrylic.vtable().put_TintColor)(acrylic.as_raw(), color).ok()?;
+        (acrylic.vtable().put_TintOpacity)(acrylic.as_raw(), fraction).ok()?;
+    }
+    acrylic.cast::<IBrush>()
+}
+
+fn classify_look_error(error: Error) -> LookApply {
+    if error.code() == RO_E_CLOSED {
+        LookApply::Closed
+    } else {
+        LookApply::Failed(error)
+    }
+}
+
+fn apply_element_look(update: &LookUpdate) -> LookApply {
+    let was_glass = matches!(update.applied, ElementLook::Glass { .. });
+    let set_opacity = |value: f64| -> Result<()> {
+        unsafe { (update.element.vtable().SetOpacity)(update.element.as_raw(), value).ok() }
+    };
+    let restore_fill = || -> Result<()> {
+        match &update.shape {
+            Some(shape) if was_glass => restore_original_fill(shape, update.original_fill.as_ref()),
+            _ => Ok(()),
+        }
+    };
+    let apply_transparent = || -> LookApply {
+        if let Err(error) = restore_fill() {
+            return classify_look_error(error);
+        }
+        if let Err(error) = set_opacity(0.0) {
+            return classify_look_error(error);
+        }
+        let mut actual = f64::NAN;
+        if let Err(error) = unsafe {
+            (update.element.vtable().GetOpacity)(update.element.as_raw(), &mut actual).ok()
+        } {
+            return classify_look_error(error);
+        }
+        if actual != 0.0 {
+            return LookApply::Failed(Error::new(E_FAIL, "Taskbar opacity readback is not 0."));
+        }
+        LookApply::Applied {
+            actual: ElementLook::Transparent,
+            fallback: None,
+        }
+    };
+
+    match update.target {
+        ElementLook::Solid => {
+            if update.applied == ElementLook::Solid {
+                return LookApply::Applied {
+                    actual: ElementLook::Solid,
+                    fallback: None,
+                };
+            }
+            if let Err(error) = restore_fill() {
+                return classify_look_error(error);
+            }
+            match set_opacity(update.orig_opacity) {
+                Ok(()) => LookApply::Applied {
+                    actual: ElementLook::Solid,
+                    fallback: None,
+                },
+                Err(error) => classify_look_error(error),
+            }
+        }
+        ElementLook::Transparent => apply_transparent(),
+        ElementLook::Glass {
+            mode,
+            opacity,
+            tint,
+        } => {
+            if let Err(error) = set_opacity(update.orig_opacity) {
+                return classify_look_error(error);
+            }
+            let Some(shape) = &update.shape else {
+                let mut outcome = apply_transparent();
+                if let LookApply::Applied { fallback, .. } = &mut outcome {
+                    *fallback = Some("shape unavailable".to_owned());
+                }
+                return outcome;
+            };
+            match create_glass_brush(mode, opacity, tint) {
+                Ok(brush) => {
+                    if let Err(error) =
+                        unsafe { (shape.vtable().put_Fill)(shape.as_raw(), brush.as_raw()).ok() }
+                    {
+                        if error.code() == RO_E_CLOSED {
+                            return LookApply::Closed;
+                        }
+                        let mut outcome = apply_transparent();
+                        if let LookApply::Applied { fallback, .. } = &mut outcome {
+                            *fallback =
+                                Some(format!("fill rejected (0x{:08X})", error.code().0 as u32));
+                        }
+                        return outcome;
+                    }
+                    LookApply::Applied {
+                        actual: update.target,
+                        fallback: None,
+                    }
+                }
+                Err(error) => {
+                    let mut outcome = apply_transparent();
+                    if let LookApply::Applied { fallback, .. } = &mut outcome {
+                        *fallback = Some(format!(
+                            "AcrylicBrush unavailable (0x{:08X})",
+                            error.code().0 as u32
+                        ));
+                    }
+                    outcome
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct TreeState {
     epoch: u64,
@@ -240,7 +545,7 @@ struct TreeState {
     unresolved_frames: HashSet<u64>,
     frame_hwnds: HashMap<u64, isize>,
     xaml_sources: HashSet<u64>,
-    saved: HashMap<u64, (IUIElement, f64, u64, bool)>,
+    saved: HashMap<u64, SavedElement>,
     targets: HashMap<u64, (u64, bool)>,
     pending: HashMap<u64, bool>,
 }
@@ -651,57 +956,80 @@ impl Session {
         }
         for _ in 0..4 {
             let desired = self.policy();
-            let updates: Option<Vec<(u64, IUIElement, f64, bool)>> =
-                TREE.with(|tree| -> Result<_> {
-                    let mut state = tree
-                        .try_borrow_mut()
-                        .map_err(|_| Error::from(E_UNEXPECTED))?;
-                    if state.epoch != self.epoch || state.saved.is_empty() {
-                        return Ok(None);
+            let updates: Option<Vec<LookUpdate>> = TREE.with(|tree| -> Result<_> {
+                let mut state = tree
+                    .try_borrow_mut()
+                    .map_err(|_| Error::from(E_UNEXPECTED))?;
+                if state.epoch != self.epoch || state.saved.is_empty() {
+                    return Ok(None);
+                }
+                if !force_recheck && !state.monitors_dirty && state.applied_policy == Some(desired)
+                {
+                    return Ok(None);
+                }
+                let mut list = Vec::new();
+                for (&handle, entry) in &state.saved {
+                    let frame_mon =
+                        live_frame_monitor(state.frame_hwnds.get(&entry.frame).copied());
+                    let target = element_look(desired, frame_mon, entry.fill);
+                    if target != entry.applied {
+                        list.push(LookUpdate {
+                            handle,
+                            element: entry.element.clone(),
+                            shape: entry.shape.clone(),
+                            original_fill: entry.original_fill.clone(),
+                            orig_opacity: entry.opacity,
+                            applied: entry.applied,
+                            target,
+                        });
                     }
-                    if !force_recheck
-                        && !state.monitors_dirty
-                        && state.applied_policy == Some(desired)
-                    {
-                        return Ok(None);
-                    }
-                    let mut list = Vec::new();
-                    for (&target, (element, orig_opacity, frame, cur_solid)) in &state.saved {
-                        let frame_mon = live_frame_monitor(state.frame_hwnds.get(frame).copied());
-                        let target_solid = should_element_be_solid(desired, frame_mon);
-                        if target_solid != *cur_solid {
-                            let target_opacity = if target_solid { *orig_opacity } else { 0.0 };
-                            list.push((target, element.clone(), target_opacity, target_solid));
-                        }
-                    }
-                    if list.is_empty() {
-                        state.applied_policy = Some(desired);
-                        state.monitors_dirty = false;
-                        return Ok(None);
-                    }
-                    Ok(Some(list))
-                })?;
+                }
+                if list.is_empty() {
+                    state.applied_policy = Some(desired);
+                    state.monitors_dirty = false;
+                    return Ok(None);
+                }
+                Ok(Some(list))
+            })?;
             let Some(updates) = updates else {
                 return Ok(());
             };
             let mut applied = Vec::with_capacity(updates.len());
             let mut closed = Vec::new();
             let mut all_ok = true;
-            for (target, element, target_opacity, target_solid) in &updates {
+            for update in &updates {
                 if !self.active.load(Ordering::Acquire) {
                     drop(updates);
                     return Ok(());
                 }
-                match unsafe {
-                    (element.vtable().SetOpacity)(element.as_raw(), *target_opacity).ok()
-                } {
-                    Ok(()) => applied.push((*target, *target_solid)),
-                    Err(err) if err.code() == RO_E_CLOSED => {
-                        // Torn-down monitor elements stay permanently closed; prune them once instead of retrying.
-                        closed.push(*target);
+                match apply_element_look(update) {
+                    LookApply::Applied { actual, fallback } => {
+                        if let Some(reason) = fallback {
+                            self.log(format!(
+                                "Bridge.GlassFallback handle={} reason={reason}",
+                                update.handle
+                            ));
+                        } else if matches!(actual, ElementLook::Glass { .. }) {
+                            self.log(format!(
+                                "Bridge.LookApplied handle={} look={actual:?}",
+                                update.handle
+                            ));
+                        } else if matches!(update.applied, ElementLook::Glass { .. }) {
+                            self.log(format!(
+                                "Bridge.LookRestored handle={} look={actual:?}",
+                                update.handle
+                            ));
+                        }
+                        applied.push((update.handle, actual));
                     }
-                    Err(_) => {
+                    LookApply::Closed => closed.push(update.handle),
+                    LookApply::Failed(error) => {
                         all_ok = false;
+                        self.log(format!(
+                            "Bridge.LookFailed handle={} err=0x{:08X}",
+                            update.handle,
+                            error.code().0 as u32
+                        ));
                     }
                 }
             }
@@ -709,23 +1037,23 @@ impl Session {
             if applied.is_empty() && closed.is_empty() && !all_ok {
                 return Ok(());
             }
-            let (need_retry, dropped_closed): (bool, Vec<IUIElement>) =
+            let (need_retry, dropped_closed): (bool, Vec<SavedElement>) =
                 TREE.with(|tree| -> Result<_> {
                     let mut state = tree
                         .try_borrow_mut()
                         .map_err(|_| Error::from(E_UNEXPECTED))?;
                     let mut removed = Vec::with_capacity(closed.len());
                     if state.epoch == self.epoch {
-                        for (target, target_solid) in applied {
-                            if let Some(entry) = state.saved.get_mut(&target) {
-                                entry.3 = target_solid;
+                        for (handle, actual) in applied {
+                            if let Some(entry) = state.saved.get_mut(&handle) {
+                                entry.applied = actual;
                             }
                         }
-                        for target in closed {
-                            if let Some((element, _, _, _)) = state.saved.remove(&target) {
-                                removed.push(element);
+                        for handle in closed {
+                            if let Some(entry) = state.saved.remove(&handle) {
+                                removed.push(entry);
                             }
-                            state.targets.remove(&target);
+                            state.targets.remove(&handle);
                         }
                         if all_ok {
                             state.applied_policy = Some(desired);
@@ -736,7 +1064,7 @@ impl Session {
                         Ok((false, removed))
                     }
                 })?;
-            // Drop closed COM interfaces strictly outside any RefCell borrow.
+            // Drop closed COM objects strictly outside any RefCell borrow.
             drop(dropped_closed);
             if !need_retry {
                 return Ok(());
@@ -757,10 +1085,15 @@ impl Session {
             .filter(|(_, owner)| owner.dirty)
             .map(|(thread, owner)| (*thread, owner.dispatcher.clone()))
             .collect();
+        self.log(format!(
+            "Bridge.PolicyWake epoch={} owners={}",
+            self.epoch,
+            owners.len()
+        ));
         for (thread, dispatcher) in owners {
             let session = self.clone();
             let owner = dispatcher.clone();
-            let _ = dispatcher.enqueue(move || {
+            if let Err(error) = dispatcher.enqueue(move || {
                 let guarded = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
                     if !session.active.load(Ordering::Acquire) {
                         return Ok(());
@@ -769,13 +1102,25 @@ impl Session {
                         return Err(Error::from(RPC_E_WRONG_THREAD));
                     }
                     let _ = session.resolve_frame_hwnds_current_thread();
-                    session.sync_policy_current_thread(true)
+                    let result = session.sync_policy_current_thread(true);
+                    if let Err(error) = &result {
+                        session.log(format!(
+                            "Bridge.PolicySyncFailed thread={thread} err=0x{:08X}",
+                            error.code().0 as u32
+                        ));
+                    }
+                    result
                 }));
                 match guarded {
                     Ok(res) => res,
                     Err(_) => Err(Error::from(E_FAIL)),
                 }
-            });
+            }) {
+                self.log(format!(
+                    "Bridge.PolicyEnqueueFailed thread={thread} err=0x{:08X}",
+                    error.code().0 as u32
+                ));
+            }
         }
         Ok(())
     }
@@ -892,7 +1237,7 @@ impl Session {
         }
 
         if mutation != 0 {
-            let removed: Option<(IUIElement, f64, u64, bool)> = TREE.with(|tree| -> Result<_> {
+            let removed: Option<SavedElement> = TREE.with(|tree| -> Result<_> {
                 let mut state = tree
                     .try_borrow_mut()
                     .map_err(|_| Error::from(E_UNEXPECTED))?;
@@ -906,18 +1251,30 @@ impl Session {
                 state.pending.remove(&handle);
                 Ok(saved)
             })?;
-            if let Some((element, opacity, _, _)) = removed {
-                if let Err(error) =
-                    unsafe { (element.vtable().SetOpacity)(element.as_raw(), opacity).ok() }
-                {
+            if let Some(entry) = removed {
+                if matches!(entry.applied, ElementLook::Glass { .. }) {
+                    if let Some(shape) = &entry.shape {
+                        if let Err(error) =
+                            restore_original_fill(shape, entry.original_fill.as_ref())
+                        {
+                            self.log(format!(
+                                "Bridge.RemoveFillRestoreSkipped handle={handle} err=0x{:08X}",
+                                error.code().0 as u32
+                            ));
+                        }
+                    }
+                }
+                if let Err(error) = unsafe {
+                    (entry.element.vtable().SetOpacity)(entry.element.as_raw(), entry.opacity).ok()
+                } {
                     // Torn-down monitor or display-change trees can reject SetOpacity (`RO_E_CLOSED`).
                     self.log(format!(
                         "Bridge.RemoveRestoreSkipped handle={handle} err=0x{:08X}",
                         error.code().0 as u32
                     ));
                 }
-                // `element` drops here with zero RefCell borrows held.
-                drop(element);
+                // `entry` drops here with zero RefCell borrows held.
+                drop(entry);
             }
         } else {
             let candidates = TREE.with(|tree| -> Result<Vec<(u64, u64, bool)>> {
@@ -974,6 +1331,25 @@ impl Session {
                     }
                     let object = unsafe { IUnknown::from_raw(raw) };
                     let element: IUIElement = object.cast()?;
+                    let shape = if fill {
+                        object.cast::<IShape>().ok()
+                    } else {
+                        None
+                    };
+                    let original_fill = match &shape {
+                        Some(shape) => {
+                            let mut raw_fill = std::ptr::null_mut();
+                            unsafe {
+                                (shape.vtable().get_Fill)(shape.as_raw(), &mut raw_fill).ok()?;
+                            }
+                            if raw_fill.is_null() {
+                                None
+                            } else {
+                                Some(unsafe { IUnknown::from_raw(raw_fill) })
+                            }
+                        }
+                        None => None,
+                    };
                     let mut opacity = 0.0;
                     let frame_hwnd = TREE.with(|tree| {
                         tree.try_borrow()
@@ -981,51 +1357,75 @@ impl Session {
                             .and_then(|s| s.frame_hwnds.get(&frame).copied())
                     });
                     let frame_monitor = live_frame_monitor(frame_hwnd);
-                    let solid = should_element_be_solid(desired_policy, frame_monitor);
+                    let target_look = element_look(desired_policy, frame_monitor, fill);
+                    let mut actual_look = ElementLook::Solid;
                     unsafe {
                         (element.vtable().GetOpacity)(element.as_raw(), &mut opacity).ok()?;
-                        if !self.inspect {
-                            if !self.begin_change(thread)? {
-                                return Ok(());
-                            }
-                            // Clone COM interface OUTSIDE any RefCell borrow.
-                            let backup = element.clone();
-                            let unused_backup: Option<IUIElement> =
-                                TREE.with(|tree| -> Result<_> {
-                                    let mut state = tree
-                                        .try_borrow_mut()
-                                        .map_err(|_| Error::from(E_UNEXPECTED))?;
-                                    if let std::collections::hash_map::Entry::Vacant(slot) =
-                                        state.saved.entry(target)
-                                    {
-                                        slot.insert((backup, opacity, frame, true));
-                                        Ok(None)
-                                    } else {
-                                        Ok(Some(backup))
-                                    }
-                                })?;
-                            drop(unused_backup);
-                            if !solid {
-                                (element.vtable().SetOpacity)(element.as_raw(), 0.0).ok()?;
-                                let mut actual = f64::NAN;
-                                (element.vtable().GetOpacity)(element.as_raw(), &mut actual)
-                                    .ok()?;
-                                if actual != 0.0 {
-                                    return Err(Error::new(
-                                        E_FAIL,
-                                        "Taskbar opacity readback is not 0.",
+                    }
+                    if !self.inspect {
+                        if !self.begin_change(thread)? {
+                            return Ok(());
+                        }
+                        // Clone COM interfaces OUTSIDE any RefCell borrow.
+                        let backup = SavedElement {
+                            element: element.clone(),
+                            opacity,
+                            frame,
+                            fill,
+                            applied: ElementLook::Solid,
+                            shape: shape.clone(),
+                            original_fill: original_fill.clone(),
+                        };
+                        let unused_backup: Option<SavedElement> =
+                            TREE.with(|tree| -> Result<_> {
+                                let mut state = tree
+                                    .try_borrow_mut()
+                                    .map_err(|_| Error::from(E_UNEXPECTED))?;
+                                if let std::collections::hash_map::Entry::Vacant(slot) =
+                                    state.saved.entry(target)
+                                {
+                                    slot.insert(backup);
+                                    Ok(None)
+                                } else {
+                                    Ok(Some(backup))
+                                }
+                            })?;
+                        drop(unused_backup);
+                        let update = LookUpdate {
+                            handle: target,
+                            element: element.clone(),
+                            shape: shape.clone(),
+                            original_fill: original_fill.clone(),
+                            orig_opacity: opacity,
+                            applied: ElementLook::Solid,
+                            target: target_look,
+                        };
+                        let outcome = apply_element_look(&update);
+                        drop(update);
+                        match outcome {
+                            LookApply::Applied { actual, fallback } => {
+                                if let Some(reason) = fallback {
+                                    self.log(format!(
+                                        "Bridge.GlassFallback handle={target} reason={reason}"
+                                    ));
+                                } else if matches!(actual, ElementLook::Glass { .. }) {
+                                    self.log(format!(
+                                        "Bridge.LookApplied handle={target} look={actual:?}"
                                     ));
                                 }
+                                actual_look = actual;
                             }
+                            LookApply::Closed => return Err(Error::from(RO_E_CLOSED)),
+                            LookApply::Failed(error) => return Err(error),
                         }
                     }
                     TREE.with(|tree| -> Result<()> {
                         let mut state = tree
                             .try_borrow_mut()
                             .map_err(|_| Error::from(E_UNEXPECTED))?;
-                        if !self.inspect && !solid {
+                        if !self.inspect {
                             if let Some(entry) = state.saved.get_mut(&target) {
-                                entry.3 = false;
+                                entry.applied = actual_look;
                             }
                         }
                         state.targets.insert(target, (frame, fill));
@@ -1110,16 +1510,37 @@ impl Session {
                     })?;
                     let mut failed = HashMap::new();
                     let mut failure = None;
-                    for (handle, (element, opacity, frame, solid)) in saved {
-                        if let Err(error) =
-                            unsafe { (element.vtable().SetOpacity)(element.as_raw(), opacity).ok() }
-                        {
+                    for (handle, entry) in saved {
+                        let mut restore_error = None;
+                        if matches!(entry.applied, ElementLook::Glass { .. }) {
+                            if let Some(shape) = &entry.shape {
+                                if let Err(error) =
+                                    restore_original_fill(shape, entry.original_fill.as_ref())
+                                {
+                                    restore_error = Some(error);
+                                } else {
+                                    session.log(format!("Bridge.LookRestored handle={handle}"));
+                                }
+                            }
+                        }
+                        if restore_error.is_none() {
+                            if let Err(error) = unsafe {
+                                (entry.element.vtable().SetOpacity)(
+                                    entry.element.as_raw(),
+                                    entry.opacity,
+                                )
+                                .ok()
+                            } {
+                                restore_error = Some(error);
+                            }
+                        }
+                        if let Some(error) = restore_error {
                             if error.code() == RO_E_CLOSED {
                                 // Already-destroyed monitor tree cannot be restored and needs no retry.
                                 session.log(format!("Bridge.RestoreClosedSkipped handle={handle}"));
                             } else {
                                 failure = Some(error);
-                                failed.insert(handle, (element, opacity, frame, solid));
+                                failed.insert(handle, entry);
                             }
                         }
                     }
@@ -1645,6 +2066,114 @@ mod tests {
         assert_eq!(
             std::mem::offset_of!(IDesktopWindowXamlSourceNative_Vtbl, GetWindowHandle),
             4 * 8
+        );
+        assert_eq!(std::mem::offset_of!(IShape_Vtbl, get_Fill), 6 * 8);
+        assert_eq!(std::mem::offset_of!(IShape_Vtbl, put_Fill), 7 * 8);
+        assert_eq!(std::mem::offset_of!(IBrush_Vtbl, get_Opacity), 6 * 8);
+        assert_eq!(std::mem::offset_of!(IBrush_Vtbl, put_Opacity), 7 * 8);
+        assert_eq!(
+            std::mem::offset_of!(IAcrylicBrush_Vtbl, get_BackgroundSource),
+            6 * 8
+        );
+        assert_eq!(
+            std::mem::offset_of!(IAcrylicBrush_Vtbl, put_BackgroundSource),
+            7 * 8
+        );
+        assert_eq!(
+            std::mem::offset_of!(IAcrylicBrush_Vtbl, get_TintColor),
+            8 * 8
+        );
+        assert_eq!(
+            std::mem::offset_of!(IAcrylicBrush_Vtbl, put_TintColor),
+            9 * 8
+        );
+        assert_eq!(
+            std::mem::offset_of!(IAcrylicBrush_Vtbl, get_TintOpacity),
+            10 * 8
+        );
+        assert_eq!(
+            std::mem::offset_of!(IAcrylicBrush_Vtbl, put_TintOpacity),
+            11 * 8
+        );
+        assert_eq!(
+            std::mem::offset_of!(IAcrylicBrushFactory_Vtbl, CreateInstance),
+            6 * 8
+        );
+        assert_eq!(std::mem::size_of::<UiColor>(), 4);
+        assert_eq!(
+            [
+                IShape::IID,
+                IBrush::IID,
+                IAcrylicBrush::IID,
+                IAcrylicBrushFactory::IID
+            ],
+            [
+                GUID::from_u128(0x786f2b75_9aa0_454d_ae06_a2466e37c832),
+                GUID::from_u128(0x8806a321_1e06_422c_a1cc_01696559e021),
+                GUID::from_u128(0x79bbcf4e_cd66_4f1b_a8b6_cd6d2977c18d),
+                GUID::from_u128(0x81a32568_f6cc_4013_8363_928ae23b7a61),
+            ]
+        );
+    }
+
+    #[test]
+    fn element_look_applies_glass_only_to_fill_and_respects_solid() {
+        let acrylic = protocol::SolidState::TRANSPARENT_ALL.with_glass(
+            protocol::BackgroundMode::Acrylic,
+            60,
+            0x20_30_40,
+        );
+        assert_eq!(
+            element_look(acrylic, None, true),
+            ElementLook::Glass {
+                mode: protocol::BackgroundMode::Acrylic,
+                opacity: 60,
+                tint: 0x20_30_40,
+            }
+        );
+        assert_eq!(element_look(acrylic, None, false), ElementLook::Transparent);
+        assert_eq!(
+            element_look(acrylic, Some(0x10001), true),
+            ElementLook::Glass {
+                mode: protocol::BackgroundMode::Acrylic,
+                opacity: 60,
+                tint: 0x20_30_40,
+            }
+        );
+
+        let transparent = protocol::SolidState::TRANSPARENT_ALL.with_glass(
+            protocol::BackgroundMode::Transparent,
+            60,
+            0x20_30_40,
+        );
+        assert_eq!(
+            element_look(transparent, None, true),
+            ElementLook::Transparent
+        );
+
+        let solid = protocol::SolidState::SOLID_ALL.with_glass(
+            protocol::BackgroundMode::Acrylic,
+            60,
+            0x20_30_40,
+        );
+        assert_eq!(element_look(solid, None, true), ElementLook::Solid);
+
+        let per_monitor = protocol::SolidState::from_monitors(false, &[0x20002]).with_glass(
+            protocol::BackgroundMode::Blur,
+            150,
+            0xffff_ffff,
+        );
+        assert_eq!(
+            element_look(per_monitor, Some(0x20002), true),
+            ElementLook::Solid
+        );
+        assert_eq!(
+            element_look(per_monitor, Some(0x10001), true),
+            ElementLook::Glass {
+                mode: protocol::BackgroundMode::Blur,
+                opacity: 0,
+                tint: 0x00ff_ffff,
+            }
         );
     }
 

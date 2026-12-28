@@ -27,7 +27,7 @@
   <a href="#support">Support</a>
 </p>
 
-TransparentBar removes the taskbar background while keeping your Windows icons and controls in place. It runs in the system tray, with optional startup at sign-in and a native menu for the settings you need.
+TransparentBar removes the taskbar background, or replaces it with optional native Blur/Acrylic glass, while keeping your Windows icons and controls in place. It runs in the system tray, with optional startup at sign-in and a native menu for the settings you need.
 
 ## Preview
 
@@ -37,7 +37,8 @@ Your wallpaper stays visible behind pinned apps and system controls. This framed
 
 ## Features
 
-- **Transparent taskbar.** A clear background without blur or color effects.
+- **Transparent taskbar.** The default clear background without blur or color effects.
+- **Blur and Acrylic backgrounds.** Optional frosted-glass taskbar modes that keep native icons and controls untouched. **Blur** uses an untinted clear frosted backdrop; **Acrylic** adds a theme-aware tint with four adjustable opacity presets (20%, 40%, 60%, 80%). On Windows 11 both use the native XAML `AcrylicBrush` (Backdrop source) applied only to `BackgroundFill`; on legacy Windows 10 taskbars they use native accent blur/acrylic states. Fully transparent mode remains the default, and the connector strip pauses automatically while Blur or Acrylic is active.
 - **Solid on maximized window.** Optional mode (off by default) that automatically restores the normal solid Windows taskbar on each monitor that currently has a maximized application window, keeping other monitors transparent and restoring transparency when minimized, unmaximized, or closed. Hides the connector strip on solid monitors.
 - **Pause transparency.** Temporarily return the taskbar to solid Windows appearance and stop connector polling/hooks without exiting.
 - **Maximized-window connector.** An optional soft gradient strip follows the visible bottom edge of a maximized window, preserving different colors across its width and updating as content scrolls. Toggle it on or off from the tray menu. Fullscreen windows hide the strip.
@@ -64,8 +65,8 @@ These are displayed values at capture time, not a benchmark or an upper limit. C
 
 | Package | Best for |
 | --- | --- |
-| [Windows installer](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-setup-v0.2.9.msi) | Start Menu integration and a standard uninstall entry |
-| [Portable ZIP](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-windows-x64-v0.2.9.zip) | Running without installation |
+| [Windows installer](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-setup-v0.3.0.msi) | Start Menu integration and a standard uninstall entry |
+| [Portable ZIP](https://github.com/Raflyf/transparentbar/releases/latest/download/TransparentBar-windows-x64-v0.3.0.zip) | Running without installation |
 
 **Requires Windows 10 or Windows 11 on an x64 PC.** No administrator access is required for normal use. ARM64 is not supported.
 
@@ -82,6 +83,10 @@ Browse [all releases](https://github.com/Raflyf/transparentbar/releases) for ear
 | **Pause transparency** | Temporarily restore the solid Windows taskbar and pause connector polling/hooks |
 | **Solid on maximized window** | Automatically return the taskbar to solid Windows appearance on each monitor that has a maximized window |
 | **Taskbar connector** | Toggle the maximized-window gradient connector strip |
+| **Transparent background** | Clear taskbar background without blur or tint (default) |
+| **Blur background** | Native untinted frosted-glass taskbar background |
+| **Acrylic background** | Native tinted frosted-glass taskbar background |
+| **Acrylic opacity** | Cycle the Acrylic tint opacity through 20%, 40%, 60%, and 80% |
 | **Run at sign-in** | Toggle startup at Windows sign-in |
 | **Check updates at launch** | Toggle the automatic startup check against GitHub Releases |
 | **Check for updates** / **Update available** | Check GitHub Releases for a newer version, then choose to download and run the installer directly from the tray or open GitHub in your browser |
@@ -100,6 +105,8 @@ Unsupported taskbar placements, Show Desktop, and per-monitor fullscreen windows
 ## Compatibility
 
 TransparentBar detects the taskbar implementation rather than relying on a fixed Windows build number. It includes separate paths for legacy and XAML taskbars, with UI-thread handling for XAML windows.
+
+Blur and Acrylic use the native backdrop effect rendered by Windows Explorer and DWM, so the host process does not add a render thread or graphics pipeline. Stock Windows XAML provides a single native frosted backdrop brush (no independent blur-radius control); Blur selects an untinted version while Acrylic applies the theme-aware tint and opacity preset. On Windows 11 the bridge swaps only the `BackgroundFill` brush and restores the original brush on mode change, pause, solid-on-maximize, and exit. If **Transparency effects** is disabled in Windows Settings or the session has no DWM composition, Windows falls back to an opaque or non-blurred surface; use **Transparent background** in that environment. The legacy Windows 10 path maps Blur and Acrylic to native accent policies.
 
 This is an **early release**. Windows updates can change taskbar behavior; compatibility with every Windows build or third-party shell is not guaranteed. Multi-monitor behavior needs validation on the Windows version you use. If a taskbar update breaks transparency, please [report the issue](https://github.com/Raflyf/transparentbar/issues/new).
 
@@ -185,7 +192,7 @@ Releases published prior to SignPath CI integration (including `v0.2.4`) remain 
 
 TransparentBar does not collect, store, or transmit personal information, telemetry, analytics, screen captures, or user preferences to developer servers or third parties.
 
-- **Local settings and diagnostics:** Tray preferences (`TaskbarConnector`, `SolidOnMaximize`, `PauseTransparency`, `CheckUpdatesAtStartup`) are stored locally under `HKCU\Software\TransparentBar`, and optional startup at sign-in writes only to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Startup diagnostics are saved locally to `%LOCALAPPDATA%\TransparentBar\startup.log` and automatically trimmed on launch when oversized.
+- **Local settings and diagnostics:** Tray preferences (`TaskbarConnector`, `SolidOnMaximize`, `PauseTransparency`, `BackgroundEffect`, `BackgroundOpacity`, `CheckUpdatesAtStartup`) are stored locally under `HKCU\Software\TransparentBar`, and optional startup at sign-in writes only to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Startup diagnostics are saved locally to `%LOCALAPPDATA%\TransparentBar\startup.log` and automatically trimmed on launch when oversized.
 - **Maximized-window connector:** Screen edge samples are processed solely in memory to match the connector gradient and are never saved to disk or transmitted over the network.
 - **Update check:** On startup and when triggered manually from **Check for updates**, TransparentBar sends read-only HTTPS requests (`HEAD https://github.com/Raflyf/TransparentBar/releases/latest` with redirects disabled, falling back to `GET https://api.github.com/repos/Raflyf/TransparentBar/releases/latest`) with `User-Agent: TransparentBar` to compare release tags. No personal identifiers, local paths, or screen data are sent, and release pages open in your browser only when you choose to open them.
 - **External links:** Selecting **Buy me a coffee** or repository links opens external websites in your default browser under their own privacy policies.

@@ -27,11 +27,40 @@ pub const SESSION_TOKEN_HEX_LEN: usize = 32;
 pub const MAX_SOLID_MONITORS: usize = 8;
 
 #[allow(dead_code)]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackgroundMode {
+    #[default]
+    Transparent = 0,
+    Blur = 1,
+    Acrylic = 2,
+}
+
+impl BackgroundMode {
+    #[allow(dead_code)]
+    pub fn from_raw(value: u32) -> Self {
+        match value {
+            1 => Self::Blur,
+            2 => Self::Acrylic,
+            _ => Self::Transparent,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SolidState {
     pub solid_all: bool,
     pub count: u8,
     pub monitors: [u64; MAX_SOLID_MONITORS],
+    pub mode: BackgroundMode,
+    pub opacity: u8,
+    pub tint: u32,
 }
 
 impl SolidState {
@@ -40,6 +69,9 @@ impl SolidState {
         solid_all: false,
         count: 0,
         monitors: [0; MAX_SOLID_MONITORS],
+        mode: BackgroundMode::Transparent,
+        opacity: 0,
+        tint: 0,
     };
 
     #[allow(dead_code)]
@@ -47,7 +79,18 @@ impl SolidState {
         solid_all: true,
         count: 0,
         monitors: [0; MAX_SOLID_MONITORS],
+        mode: BackgroundMode::Transparent,
+        opacity: 0,
+        tint: 0,
     };
+
+    #[allow(dead_code)]
+    pub const fn with_glass(mut self, mode: BackgroundMode, opacity: u8, tint: u32) -> Self {
+        self.mode = mode;
+        self.opacity = if opacity > 100 { 100 } else { opacity };
+        self.tint = tint & 0x00ff_ffff;
+        self
+    }
 
     #[allow(dead_code)]
     pub fn from_monitors(solid_all: bool, monitors: &[isize]) -> Self {
@@ -344,6 +387,9 @@ pub struct StartupStatus {
     pub policy_seq: AtomicU32,
     pub monitor_count: AtomicU32,
     pub solid_monitors: [AtomicU64; MAX_SOLID_MONITORS],
+    pub bg_mode: AtomicU32,
+    pub bg_opacity: AtomicU32,
+    pub bg_tint: AtomicU32,
 }
 
 pub struct StatusChannel {
@@ -403,6 +449,9 @@ impl StatusChannel {
             for slot in &data.solid_monitors {
                 slot.store(0, Ordering::Relaxed);
             }
+            data.bg_mode.store(0, Ordering::Relaxed);
+            data.bg_opacity.store(0, Ordering::Relaxed);
+            data.bg_tint.store(0, Ordering::Relaxed);
             data.magic.store(STATUS_MAGIC, Ordering::Release);
             Ok(channel)
         }
@@ -485,6 +534,11 @@ impl StatusChannel {
             let value = if i < count { state.monitors[i] } else { 0 };
             slot.store(value, Ordering::Relaxed);
         }
+        data.bg_mode.store(state.mode.as_u32(), Ordering::Relaxed);
+        data.bg_opacity
+            .store(u32::from(state.opacity.min(100)), Ordering::Relaxed);
+        data.bg_tint
+            .store(state.tint & 0x00ff_ffff, Ordering::Relaxed);
         data.policy_seq
             .store(start.wrapping_add(2) & !1, Ordering::Release);
     }
@@ -508,6 +562,9 @@ impl StatusChannel {
             {
                 *dst = src.load(Ordering::Relaxed);
             }
+            let mode = BackgroundMode::from_raw(data.bg_mode.load(Ordering::Relaxed));
+            let opacity = data.bg_opacity.load(Ordering::Relaxed).min(100) as u8;
+            let tint = data.bg_tint.load(Ordering::Relaxed) & 0x00ff_ffff;
             std::sync::atomic::fence(Ordering::Acquire);
             let seq2 = data.policy_seq.load(Ordering::Acquire);
             if seq1 == seq2 {
@@ -515,6 +572,9 @@ impl StatusChannel {
                     solid_all,
                     count: if solid_all { 0 } else { count as u8 },
                     monitors,
+                    mode,
+                    opacity,
+                    tint,
                 };
             }
         }
@@ -623,10 +683,13 @@ mod tests {
         assert_ne!(event_name(token_a, "Ready"), event_name(token_b, "Ready"));
         assert_ne!(event_name(token_a, "Ready"), event_name(token_a, "Stop"));
         assert_ne!(status_name(token_a), status_name(token_b));
-        assert_eq!(std::mem::size_of::<StartupStatus>(), 120);
+        assert_eq!(std::mem::size_of::<StartupStatus>(), 136);
         assert_eq!(std::mem::offset_of!(StartupStatus, error), 24);
         assert_eq!(std::mem::offset_of!(StartupStatus, suspended), 44);
         assert_eq!(std::mem::offset_of!(StartupStatus, solid_monitors), 56);
+        assert_eq!(std::mem::offset_of!(StartupStatus, bg_mode), 120);
+        assert_eq!(std::mem::offset_of!(StartupStatus, bg_opacity), 124);
+        assert_eq!(std::mem::offset_of!(StartupStatus, bg_tint), 128);
     }
 
     #[test]
@@ -717,5 +780,25 @@ mod tests {
         assert_eq!(bridge_ch.policy(), SolidState::SOLID_ALL);
         host_ch.set_policy(SolidState::TRANSPARENT_ALL);
         assert_eq!(bridge_ch.policy(), SolidState::TRANSPARENT_ALL);
+
+        let glass = SolidState::TRANSPARENT_ALL.with_glass(BackgroundMode::Acrylic, 55, 0x12_34_56);
+        host_ch.set_policy(glass);
+        let read_glass = bridge_ch.policy();
+        assert_eq!(read_glass.mode, BackgroundMode::Acrylic);
+        assert_eq!(read_glass.opacity, 55);
+        assert_eq!(read_glass.tint, 0x12_34_56);
+        assert_eq!(read_glass, glass);
+        let per_monitor_glass = SolidState::from_monitors(false, &[0x10001]).with_glass(
+            BackgroundMode::Blur,
+            250,
+            0xffff_ffff,
+        );
+        host_ch.set_policy(per_monitor_glass);
+        let read_blur = bridge_ch.policy();
+        assert_eq!(read_blur.mode, BackgroundMode::Blur);
+        assert_eq!(read_blur.opacity, 100);
+        assert_eq!(read_blur.tint, 0x00ff_ffff);
+        assert!(read_blur.contains_monitor(0x10001));
+        assert!(!read_blur.solid_all);
     }
 }

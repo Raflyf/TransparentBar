@@ -51,7 +51,11 @@ const SETTINGS_KEY: PCWSTR = w!(r"Software\TransparentBar");
 const CONNECTOR_VALUE: PCWSTR = w!("TaskbarConnector");
 const SOLID_MAXIMIZED_VALUE: PCWSTR = w!("SolidOnMaximize");
 const PAUSE_VALUE: PCWSTR = w!("PauseTransparency");
+const BACKGROUND_MODE_VALUE: PCWSTR = w!("BackgroundEffect");
+const BACKGROUND_OPACITY_VALUE: PCWSTR = w!("BackgroundOpacity");
 const AUTO_UPDATE_VALUE: PCWSTR = w!("CheckUpdatesAtStartup");
+const DEFAULT_BACKGROUND_OPACITY: u32 = 60;
+const BACKGROUND_OPACITY_PRESETS: [u32; 4] = [20, 40, 60, 80];
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const MENU_MESSAGE: u32 = WM_APP + 4;
 const UPDATE_MESSAGE: u32 = WM_APP + 6;
@@ -71,6 +75,10 @@ const SUPPORT: usize = 8;
 const AUTO_UPDATE: usize = 10;
 const SOLID_MAXIMIZED: usize = 11;
 const PAUSE_TRANSPARENCY: usize = 12;
+const BACKGROUND_TRANSPARENT: usize = 13;
+const BACKGROUND_BLUR: usize = 14;
+const BACKGROUND_ACRYLIC: usize = 15;
+const BACKGROUND_OPACITY: usize = 16;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const REFRESH_TIMER_ID: usize = 1;
 const CONNECTOR_TIMER_ID: usize = 2;
@@ -94,8 +102,9 @@ mod menu_ipc;
 mod protocol;
 mod updater;
 use protocol::{
-    event_name, format_init_data, generate_session_token, InitializeXaml, OwnerSecurityAttributes,
-    SolidState, StatusChannel, BRIDGE_CLSID, BRIDGE_FILE, MAX_SOLID_MONITORS,
+    event_name, format_init_data, generate_session_token, BackgroundMode, InitializeXaml,
+    OwnerSecurityAttributes, SolidState, StatusChannel, BRIDGE_CLSID, BRIDGE_FILE,
+    MAX_SOLID_MONITORS,
 };
 static RESTART: AtomicBool = AtomicBool::new(false);
 
@@ -584,6 +593,10 @@ impl XamlSession {
             return Ok(());
         }
         self.status.set_policy(policy);
+        protocol::trace(&format!(
+            "Host.Policy mode={:?} opacity={} tint=0x{:06X} solid_all={} monitors={}",
+            policy.mode, policy.opacity, policy.tint, policy.solid_all, policy.count
+        ));
         unsafe { SetEvent(self.policy) }
     }
     fn restore(&self) -> Result<()> {
@@ -618,6 +631,37 @@ struct TaskbarService {
     xaml: Option<XamlSession>,
     saved: Vec<(HWND, AccentPolicy)>,
     policy: SolidState,
+}
+
+fn legacy_accent_color(opacity: u8, tint: u32) -> u32 {
+    let alpha = (u32::from(opacity.min(100)) * 255 / 100).max(1);
+    let r = (tint >> 16) & 0xff;
+    let g = (tint >> 8) & 0xff;
+    let b = tint & 0xff;
+    (alpha << 24) | (b << 16) | (g << 8) | r
+}
+
+fn legacy_accent_policy(policy: SolidState) -> AccentPolicy {
+    match policy.mode {
+        BackgroundMode::Transparent => AccentPolicy {
+            state: 2,
+            flags: 0,
+            color: 0,
+            animation: 0,
+        },
+        BackgroundMode::Blur => AccentPolicy {
+            state: 3,
+            flags: 2,
+            color: 0,
+            animation: 0,
+        },
+        BackgroundMode::Acrylic => AccentPolicy {
+            state: 4,
+            flags: 0,
+            color: legacy_accent_color(policy.opacity, policy.tint),
+            animation: 0,
+        },
+    }
 }
 impl TaskbarService {
     fn connect(generation: u32, initial_policy: SolidState) -> Result<Self> {
@@ -688,12 +732,7 @@ impl TaskbarService {
                         let mut desired = if make_solid {
                             original
                         } else {
-                            AccentPolicy {
-                                state: 2,
-                                flags: 0,
-                                color: 0,
-                                animation: 0,
-                            }
+                            legacy_accent_policy(self.policy)
                         };
                         let mut data = CompositionData {
                             attribute: 19,
@@ -839,7 +878,7 @@ fn set_startup(enabled: bool) -> Result<()> {
     }
 }
 
-fn settings_flag(value: PCWSTR, fallback: bool) -> Result<bool> {
+fn settings_u32(value: PCWSTR, fallback: u32) -> Result<u32> {
     let mut data: u32 = 0;
     let mut bytes = std::mem::size_of::<u32>() as u32;
     let status = unsafe {
@@ -857,10 +896,10 @@ fn settings_flag(value: PCWSTR, fallback: bool) -> Result<bool> {
         return Ok(fallback);
     }
     status.ok()?;
-    Ok(data != 0)
+    Ok(data)
 }
 
-fn set_settings_flag(value: PCWSTR, enabled: bool) -> Result<()> {
+fn set_settings_u32(value: PCWSTR, word: u32) -> Result<()> {
     unsafe {
         let mut key = HKEY::default();
         RegCreateKeyExW(
@@ -875,7 +914,6 @@ fn set_settings_flag(value: PCWSTR, enabled: bool) -> Result<()> {
             None,
         )
         .ok()?;
-        let word: u32 = if enabled { 1 } else { 0 };
         let bytes = std::slice::from_raw_parts((&word as *const u32).cast::<u8>(), 4);
         let result = RegSetValueExW(key, value, 0, REG_DWORD, Some(bytes));
         let _ = RegCloseKey(key);
@@ -883,11 +921,19 @@ fn set_settings_flag(value: PCWSTR, enabled: bool) -> Result<()> {
     }
 }
 
-fn apply_menu_theme() {
-    unsafe {
-        let mut data = 1u32;
-        let mut bytes = std::mem::size_of::<u32>() as u32;
-        let status = RegGetValueW(
+fn settings_flag(value: PCWSTR, fallback: bool) -> Result<bool> {
+    Ok(settings_u32(value, u32::from(fallback))? != 0)
+}
+
+fn set_settings_flag(value: PCWSTR, enabled: bool) -> Result<()> {
+    set_settings_u32(value, u32::from(enabled))
+}
+
+fn system_uses_light_theme() -> bool {
+    let mut data = 1u32;
+    let mut bytes = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
             HKEY_CURRENT_USER,
             w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
             w!("SystemUsesLightTheme"),
@@ -895,8 +941,34 @@ fn apply_menu_theme() {
             None,
             Some((&mut data as *mut u32).cast()),
             Some(&mut bytes),
-        );
-        let dark = status.is_ok() && data == 0;
+        )
+    };
+    status.is_err() || data != 0
+}
+
+fn background_tint() -> u32 {
+    if system_uses_light_theme() {
+        0xf2f2f2
+    } else {
+        0x202020
+    }
+}
+
+fn read_background_opacity() -> Result<u8> {
+    Ok(settings_u32(BACKGROUND_OPACITY_VALUE, DEFAULT_BACKGROUND_OPACITY)?.min(100) as u8)
+}
+
+fn next_background_opacity(current: u8) -> u8 {
+    BACKGROUND_OPACITY_PRESETS
+        .iter()
+        .copied()
+        .find(|&preset| preset > u32::from(current))
+        .unwrap_or(BACKGROUND_OPACITY_PRESETS[0]) as u8
+}
+
+fn apply_menu_theme() {
+    let dark = !system_uses_light_theme();
+    unsafe {
         if let Ok(uxtheme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
             if let Some(set_mode) = GetProcAddress(uxtheme, PCSTR(135usize as *const u8)) {
                 let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
@@ -979,6 +1051,23 @@ fn is_valid_menu_command(id: usize) -> bool {
             | AUTO_UPDATE
             | SOLID_MAXIMIZED
             | PAUSE_TRANSPARENCY
+            | BACKGROUND_TRANSPARENT
+            | BACKGROUND_BLUR
+            | BACKGROUND_ACRYLIC
+            | BACKGROUND_OPACITY
+    )
+}
+
+fn is_dynamic_menu_command(id: usize) -> bool {
+    matches!(
+        id,
+        CONNECTOR
+            | SOLID_MAXIMIZED
+            | PAUSE_TRANSPARENCY
+            | BACKGROUND_TRANSPARENT
+            | BACKGROUND_BLUR
+            | BACKGROUND_ACRYLIC
+            | BACKGROUND_OPACITY
     )
 }
 
@@ -987,6 +1076,8 @@ fn build_menu_items() -> Result<Vec<menu_ipc::MenuItemSpec>> {
     let connector = settings_flag(CONNECTOR_VALUE, true)?;
     let solid_maximized = settings_flag(SOLID_MAXIMIZED_VALUE, false)?;
     let pause_transparency = settings_flag(PAUSE_VALUE, false)?;
+    let background_mode = BackgroundMode::from_raw(settings_u32(BACKGROUND_MODE_VALUE, 0)?);
+    let background_opacity = read_background_opacity()?;
     let auto_update = settings_flag(AUTO_UPDATE_VALUE, true)?;
     let update_label = if updater::is_downloading() {
         match updater::available_tag() {
@@ -1016,6 +1107,30 @@ fn build_menu_items() -> Result<Vec<menu_ipc::MenuItemSpec>> {
             id: CONNECTOR,
             label: "&Taskbar connector".to_owned(),
             checked: connector,
+            separator_before: false,
+        },
+        menu_ipc::MenuItemSpec {
+            id: BACKGROUND_TRANSPARENT,
+            label: "&Transparent background".to_owned(),
+            checked: background_mode == BackgroundMode::Transparent,
+            separator_before: true,
+        },
+        menu_ipc::MenuItemSpec {
+            id: BACKGROUND_BLUR,
+            label: "&Blur background".to_owned(),
+            checked: background_mode == BackgroundMode::Blur,
+            separator_before: false,
+        },
+        menu_ipc::MenuItemSpec {
+            id: BACKGROUND_ACRYLIC,
+            label: "Acrylic bac&kground".to_owned(),
+            checked: background_mode == BackgroundMode::Acrylic,
+            separator_before: false,
+        },
+        menu_ipc::MenuItemSpec {
+            id: BACKGROUND_OPACITY,
+            label: format!("Acrylic &opacity: {background_opacity}%"),
+            checked: false,
             separator_before: false,
         },
         menu_ipc::MenuItemSpec {
@@ -1071,7 +1186,14 @@ fn menu(hwnd: HWND, point: POINT) -> Result<usize> {
                 let label = wide(std::ffi::OsStr::new(&item.label));
                 let flags = if matches!(
                     item.id,
-                    PAUSE_TRANSPARENCY | SOLID_MAXIMIZED | CONNECTOR | STARTUP | AUTO_UPDATE
+                    PAUSE_TRANSPARENCY
+                        | SOLID_MAXIMIZED
+                        | CONNECTOR
+                        | BACKGROUND_TRANSPARENT
+                        | BACKGROUND_BLUR
+                        | BACKGROUND_ACRYLIC
+                        | STARTUP
+                        | AUTO_UPDATE
                 ) {
                     check(item.checked)
                 } else {
@@ -1167,24 +1289,72 @@ struct DynamicPolicy {
     solid_maximized: bool,
     pause_transparency: bool,
     paused: bool,
+    background_mode: BackgroundMode,
+    background_opacity: u8,
+    background_tint: u32,
 }
 
 impl DynamicPolicy {
     fn any_pause(self) -> bool {
         self.paused || self.pause_transparency
     }
+
+    fn background_active(self) -> bool {
+        self.background_mode != BackgroundMode::Transparent
+    }
+
+    fn connector_effective(self) -> bool {
+        self.connector_enabled && !self.background_active()
+    }
+}
+
+fn load_dynamic_policy() -> Result<DynamicPolicy> {
+    Ok(DynamicPolicy {
+        connector_enabled: settings_flag(CONNECTOR_VALUE, true)?,
+        solid_maximized: settings_flag(SOLID_MAXIMIZED_VALUE, false)?,
+        pause_transparency: settings_flag(PAUSE_VALUE, false)?,
+        paused: false,
+        background_mode: BackgroundMode::from_raw(settings_u32(BACKGROUND_MODE_VALUE, 0)?),
+        background_opacity: read_background_opacity()?,
+        background_tint: background_tint(),
+    })
+}
+
+fn reload_dynamic_policy(policy: &mut DynamicPolicy) {
+    if let Ok(value) = settings_flag(CONNECTOR_VALUE, true) {
+        policy.connector_enabled = value;
+    }
+    if let Ok(value) = settings_flag(SOLID_MAXIMIZED_VALUE, false) {
+        policy.solid_maximized = value;
+    }
+    if let Ok(value) = settings_flag(PAUSE_VALUE, false) {
+        policy.pause_transparency = value;
+    }
+    if let Ok(value) = settings_u32(BACKGROUND_MODE_VALUE, 0) {
+        policy.background_mode = BackgroundMode::from_raw(value);
+    }
+    if let Ok(value) = read_background_opacity() {
+        policy.background_opacity = value;
+    }
+    policy.background_tint = background_tint();
 }
 
 fn resolve_solid_state(policy: DynamicPolicy, scan: &connector::TaskbarScan) -> SolidState {
     if policy.pause_transparency {
         return SolidState::SOLID_ALL;
     }
-    if policy.solid_maximized && !policy.paused {
+    let state = if policy.solid_maximized && !policy.paused {
         let mut monitors = [0isize; MAX_SOLID_MONITORS];
         let count = scan.maximized_monitors(&mut monitors);
-        return SolidState::from_monitors(false, &monitors[..count]);
-    }
-    SolidState::TRANSPARENT_ALL
+        SolidState::from_monitors(false, &monitors[..count])
+    } else {
+        SolidState::TRANSPARENT_ALL
+    };
+    state.with_glass(
+        policy.background_mode,
+        policy.background_opacity,
+        policy.background_tint,
+    )
 }
 
 fn update_dynamic_taskbar(
@@ -1227,10 +1397,11 @@ fn update_dynamic_taskbar(
         let _ = svc.set_policy(solid_state, force);
     }
 
-    let state = connectors.update(policy.connector_enabled, solid_state, &scan);
+    let connector_enabled = policy.connector_effective();
+    let state = connectors.update(connector_enabled, solid_state, &scan);
     let now_visible = state != connector::ConnectorState::Hidden;
     CONNECTOR_VISIBLE.store(now_visible, Ordering::Relaxed);
-    let next = taskbar_timer_interval(policy.connector_enabled, any_solid, state);
+    let next = taskbar_timer_interval(connector_enabled, any_solid, state);
     if !sync_connector_timer(hwnd, next, &CONNECTOR_TIMER_MS) {
         connectors.hide_all();
         CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
@@ -1298,6 +1469,17 @@ fn command(hwnd: HWND, id: usize) -> Result<bool> {
             !settings_flag(SOLID_MAXIMIZED_VALUE, false)?,
         )?,
         PAUSE_TRANSPARENCY => set_settings_flag(PAUSE_VALUE, !settings_flag(PAUSE_VALUE, false)?)?,
+        BACKGROUND_TRANSPARENT => {
+            set_settings_u32(BACKGROUND_MODE_VALUE, BackgroundMode::Transparent.as_u32())?
+        }
+        BACKGROUND_BLUR => set_settings_u32(BACKGROUND_MODE_VALUE, BackgroundMode::Blur.as_u32())?,
+        BACKGROUND_ACRYLIC => {
+            set_settings_u32(BACKGROUND_MODE_VALUE, BackgroundMode::Acrylic.as_u32())?
+        }
+        BACKGROUND_OPACITY => {
+            let next = next_background_opacity(read_background_opacity()?);
+            set_settings_u32(BACKGROUND_OPACITY_VALUE, u32::from(next))?;
+        }
         AUTO_UPDATE => {
             set_settings_flag(AUTO_UPDATE_VALUE, !settings_flag(AUTO_UPDATE_VALUE, true)?)?
         }
@@ -1313,7 +1495,7 @@ fn command(hwnd: HWND, id: usize) -> Result<bool> {
         ABOUT => unsafe {
             MessageBoxW(
                 None,
-                w!("TransparentBar 0.2.9
+                w!("TransparentBar 0.3.0
 Native Rust, Windows 10 and 11 x64.
 Copyright 2026 Rafly Firmansyah.
 MIT License; may be redistributed under license terms. No warranty.
@@ -1365,7 +1547,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {
-            if message == WM_SETTINGCHANGE {
+            if message == WM_SETTINGCHANGE || message == WM_THEMECHANGED {
                 SETTINGS_DIRTY.store(true, Ordering::Release);
             }
             if message == WM_DISPLAYCHANGE {
@@ -1592,12 +1774,7 @@ fn run() -> Result<()> {
             let mut last_topology: Option<connector::TaskbarTopology> = None;
             let session_registered =
                 WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
-            let mut policy = DynamicPolicy {
-                connector_enabled: settings_flag(CONNECTOR_VALUE, true)?,
-                solid_maximized: settings_flag(SOLID_MAXIMIZED_VALUE, false)?,
-                pause_transparency: settings_flag(PAUSE_VALUE, false)?,
-                paused: false,
-            };
+            let mut policy = load_dynamic_policy()?;
             SETTINGS_DIRTY.store(false, Ordering::Relaxed);
             DISPLAY_REFRESH_STEPS.store(0, Ordering::Relaxed);
             SOLID_ACTIVE.store(false, Ordering::Relaxed);
@@ -1605,27 +1782,27 @@ fn run() -> Result<()> {
             CONNECTOR_VISIBLE.store(false, Ordering::Relaxed);
             CONNECTOR_TIMER_MS.store(0, Ordering::Relaxed);
             let result = (|| {
-                let sync_hooks = |loc: &mut HWINEVENTHOOK,
-                                  cloak: &mut HWINEVENTHOOK,
-                                  policy: DynamicPolicy| {
-                    let active = !policy.pause_transparency;
-                    PAUSED.store(policy.any_pause(), Ordering::Relaxed);
-                    CONNECTOR_ENABLED.store(active && policy.connector_enabled, Ordering::Relaxed);
-                    SOLID_MAXIMIZED_ENABLED
-                        .store(active && policy.solid_maximized, Ordering::Relaxed);
-                    sync_event_hook(
-                        loc,
-                        EVENT_OBJECT_LOCATIONCHANGE,
-                        EVENT_OBJECT_LOCATIONCHANGE,
-                        active && (policy.connector_enabled || policy.solid_maximized),
-                    );
-                    sync_event_hook(
-                        cloak,
-                        EVENT_OBJECT_CLOAKED,
-                        EVENT_OBJECT_UNCLOAKED,
-                        active && (policy.solid_maximized || policy.connector_enabled),
-                    );
-                };
+                let sync_hooks =
+                    |loc: &mut HWINEVENTHOOK, cloak: &mut HWINEVENTHOOK, policy: DynamicPolicy| {
+                        let active = !policy.pause_transparency;
+                        let connector = policy.connector_effective();
+                        PAUSED.store(policy.any_pause(), Ordering::Relaxed);
+                        CONNECTOR_ENABLED.store(active && connector, Ordering::Relaxed);
+                        SOLID_MAXIMIZED_ENABLED
+                            .store(active && policy.solid_maximized, Ordering::Relaxed);
+                        sync_event_hook(
+                            loc,
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            active && (connector || policy.solid_maximized),
+                        );
+                        sync_event_hook(
+                            cloak,
+                            EVENT_OBJECT_CLOAKED,
+                            EVENT_OBJECT_UNCLOAKED,
+                            active && (policy.solid_maximized || connector),
+                        );
+                    };
                 sync_hooks(&mut location_hook, &mut cloak_hook, policy);
                 let ipc_queue: IpcCommandQueue = Arc::new(Mutex::new(VecDeque::new()));
                 let menu_pipe = start_menu_ipc_server(hwnd, Arc::clone(&ipc_queue));
@@ -1697,13 +1874,7 @@ fn run() -> Result<()> {
                             }
                             let force_display = display_steps > 0;
                             if SETTINGS_DIRTY.swap(false, Ordering::AcqRel) {
-                                policy.connector_enabled = settings_flag(CONNECTOR_VALUE, true)
-                                    .unwrap_or(policy.connector_enabled);
-                                policy.solid_maximized =
-                                    settings_flag(SOLID_MAXIMIZED_VALUE, false)
-                                        .unwrap_or(policy.solid_maximized);
-                                policy.pause_transparency = settings_flag(PAUSE_VALUE, false)
-                                    .unwrap_or(policy.pause_transparency);
+                                reload_dynamic_policy(&mut policy);
                                 sync_hooks(&mut location_hook, &mut cloak_hook, policy);
                             }
                             if RESTART.swap(false, Ordering::AcqRel) {
@@ -1719,8 +1890,8 @@ fn run() -> Result<()> {
                                 NEEDS_LEGACY_REFRESH.store(true, Ordering::Relaxed);
                                 retries = 3;
                             }
-                            if policy.any_pause() || !policy.connector_enabled {
-                                if !policy.connector_enabled {
+                            if policy.any_pause() || !policy.connector_effective() {
+                                if !policy.connector_effective() {
                                     connectors.clear();
                                 } else {
                                     connectors.hide_all();
@@ -1823,16 +1994,8 @@ fn run() -> Result<()> {
                                     Ok(selected) => match command(hwnd, selected) {
                                         Ok(true) => PostQuitMessage(0),
                                         Ok(false) => match selected {
-                                            CONNECTOR | SOLID_MAXIMIZED | PAUSE_TRANSPARENCY => {
-                                                policy.connector_enabled =
-                                                    settings_flag(CONNECTOR_VALUE, true)
-                                                        .unwrap_or(policy.connector_enabled);
-                                                policy.solid_maximized =
-                                                    settings_flag(SOLID_MAXIMIZED_VALUE, false)
-                                                        .unwrap_or(policy.solid_maximized);
-                                                policy.pause_transparency =
-                                                    settings_flag(PAUSE_VALUE, false)
-                                                        .unwrap_or(policy.pause_transparency);
+                                            id if is_dynamic_menu_command(id) => {
+                                                reload_dynamic_policy(&mut policy);
                                                 sync_hooks(
                                                     &mut location_hook,
                                                     &mut cloak_hook,
@@ -1890,19 +2053,8 @@ fn run() -> Result<()> {
                                         break;
                                     }
                                     Ok(false) => {
-                                        if matches!(
-                                            selected,
-                                            CONNECTOR | SOLID_MAXIMIZED | PAUSE_TRANSPARENCY
-                                        ) {
-                                            policy.connector_enabled =
-                                                settings_flag(CONNECTOR_VALUE, true)
-                                                    .unwrap_or(policy.connector_enabled);
-                                            policy.solid_maximized =
-                                                settings_flag(SOLID_MAXIMIZED_VALUE, false)
-                                                    .unwrap_or(policy.solid_maximized);
-                                            policy.pause_transparency =
-                                                settings_flag(PAUSE_VALUE, false)
-                                                    .unwrap_or(policy.pause_transparency);
+                                        if is_dynamic_menu_command(selected) {
+                                            reload_dynamic_policy(&mut policy);
                                             sync_hooks(&mut location_hook, &mut cloak_hook, policy);
                                             update_dynamic_taskbar(
                                                 hwnd,
@@ -2282,6 +2434,10 @@ mod tests {
             AUTO_UPDATE,
             SOLID_MAXIMIZED,
             PAUSE_TRANSPARENCY,
+            BACKGROUND_TRANSPARENT,
+            BACKGROUND_BLUR,
+            BACKGROUND_ACRYLIC,
+            BACKGROUND_OPACITY,
         ];
         for (index, id) in commands.iter().enumerate() {
             assert!(!commands[..index].contains(id), "duplicate menu command ID");
@@ -2299,8 +2455,18 @@ mod tests {
             solid_maximized: true,
             pause_transparency: false,
             paused: false,
+            background_mode: BackgroundMode::Transparent,
+            background_opacity: 60,
+            background_tint: 0x202020,
         };
         assert!(!base.any_pause());
+        assert!(base.connector_effective());
+        let glass = DynamicPolicy {
+            background_mode: BackgroundMode::Acrylic,
+            ..base
+        };
+        assert!(glass.background_active());
+        assert!(!glass.connector_effective());
 
         let user_paused = DynamicPolicy {
             pause_transparency: true,
@@ -2345,6 +2511,49 @@ mod tests {
         assert_eq!(std::mem::size_of::<AccentPolicy>(), 16);
         assert_eq!(std::mem::offset_of!(CompositionData, data), 8);
         assert_eq!(std::mem::size_of::<CompositionData>(), 24);
+    }
+
+    #[test]
+    fn legacy_accent_policy_maps_background_modes() {
+        let transparent = legacy_accent_policy(SolidState::TRANSPARENT_ALL.with_glass(
+            BackgroundMode::Transparent,
+            60,
+            0x112233,
+        ));
+        assert_eq!(
+            (transparent.state, transparent.flags, transparent.color),
+            (2, 0, 0)
+        );
+
+        let blur = legacy_accent_policy(SolidState::TRANSPARENT_ALL.with_glass(
+            BackgroundMode::Blur,
+            60,
+            0x112233,
+        ));
+        assert_eq!((blur.state, blur.flags, blur.color), (3, 2, 0));
+
+        let acrylic = legacy_accent_policy(SolidState::TRANSPARENT_ALL.with_glass(
+            BackgroundMode::Acrylic,
+            60,
+            0x112233,
+        ));
+        assert_eq!(acrylic.state, 4);
+        assert_eq!(acrylic.flags, 0);
+        assert_eq!(acrylic.color, 0x99_33_22_11);
+        let clear = legacy_accent_policy(SolidState::TRANSPARENT_ALL.with_glass(
+            BackgroundMode::Acrylic,
+            0,
+            0x112233,
+        ));
+        assert_eq!(clear.color >> 24, 1, "legacy acrylic rejects zero alpha");
+    }
+
+    #[test]
+    fn background_opacity_presets_cycle_and_stay_bounded() {
+        assert_eq!(next_background_opacity(60), 80);
+        assert_eq!(next_background_opacity(80), 20);
+        assert_eq!(next_background_opacity(0), 20);
+        assert_eq!(next_background_opacity(100), 20);
     }
 
     #[test]
