@@ -239,6 +239,21 @@ struct IAcrylicBrush_Vtbl {
     put_AlwaysUseFallback: unsafe extern "system" fn(*mut c_void, bool) -> HRESULT,
 }
 
+#[repr(transparent)]
+#[derive(Clone)]
+struct IAcrylicBrush2(IUnknown);
+unsafe impl windows::core::Interface for IAcrylicBrush2 {
+    type Vtable = IAcrylicBrush2_Vtbl;
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0xc9645383_b19e_5ac0_86ff_3d90506dbcda);
+}
+#[repr(C)]
+struct IAcrylicBrush2_Vtbl {
+    base: windows::core::IInspectable_Vtbl,
+    get_TintLuminosityOpacity: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    put_TintLuminosityOpacity: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+}
+
 const ACRYLIC_BACKGROUND_SOURCE_BACKDROP: i32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,6 +392,24 @@ fn restore_original_fill(shape: &IShape, original_fill: Option<&IUnknown>) -> Re
     unsafe { (shape.vtable().put_Fill)(shape.as_raw(), raw).ok() }
 }
 
+fn glass_tint_opacity(mode: protocol::BackgroundMode, opacity_percent: u8) -> f64 {
+    match mode {
+        protocol::BackgroundMode::Acrylic => f64::from(opacity_percent.min(100)) / 100.0,
+        _ => 0.0,
+    }
+}
+
+fn glass_tint_luminosity(mode: protocol::BackgroundMode) -> Option<f64> {
+    // TintLuminosityOpacity is nullable. Leaving it unset lets Windows auto-tune it from
+    // TintColor/TintOpacity, which still darkens an otherwise untinted Blur brush. Pinning it to
+    // zero for Blur keeps that mode pure backdrop blur; Acrylic keeps the automatic luminosity
+    // layer so its theme tint visibly separates it from Blur.
+    match mode {
+        protocol::BackgroundMode::Blur => Some(0.0),
+        _ => None,
+    }
+}
+
 fn create_glass_brush(
     mode: protocol::BackgroundMode,
     opacity_percent: u8,
@@ -399,10 +432,6 @@ fn create_glass_brush(
     }
     let instance = unsafe { IUnknown::from_raw(raw) };
     let acrylic: IAcrylicBrush = instance.cast()?;
-    let fraction = match mode {
-        protocol::BackgroundMode::Acrylic => f64::from(opacity_percent.min(100)) / 100.0,
-        _ => 0.0,
-    };
     let color = UiColor {
         a: 255,
         r: ((tint >> 16) & 0xff) as u8,
@@ -416,7 +445,22 @@ fn create_glass_brush(
         )
         .ok()?;
         (acrylic.vtable().put_TintColor)(acrylic.as_raw(), color).ok()?;
-        (acrylic.vtable().put_TintOpacity)(acrylic.as_raw(), fraction).ok()?;
+        (acrylic.vtable().put_TintOpacity)(
+            acrylic.as_raw(),
+            glass_tint_opacity(mode, opacity_percent),
+        )
+        .ok()?;
+        if let Some(luminosity_opacity) = glass_tint_luminosity(mode) {
+            if let Ok(luminosity) = instance.cast::<IAcrylicBrush2>() {
+                let boxed = windows::Foundation::PropertyValue::CreateDouble(luminosity_opacity)?;
+                let probe = boxed.cast::<IUnknown>()?;
+                (luminosity.vtable().put_TintLuminosityOpacity)(
+                    luminosity.as_raw(),
+                    probe.as_raw(),
+                )
+                .ok()?;
+            }
+        }
     }
     acrylic.cast::<IBrush>()
 }
@@ -2096,6 +2140,14 @@ mod tests {
             11 * 8
         );
         assert_eq!(
+            std::mem::offset_of!(IAcrylicBrush2_Vtbl, get_TintLuminosityOpacity),
+            6 * 8
+        );
+        assert_eq!(
+            std::mem::offset_of!(IAcrylicBrush2_Vtbl, put_TintLuminosityOpacity),
+            7 * 8
+        );
+        assert_eq!(
             std::mem::offset_of!(IAcrylicBrushFactory_Vtbl, CreateInstance),
             6 * 8
         );
@@ -2105,15 +2157,39 @@ mod tests {
                 IShape::IID,
                 IBrush::IID,
                 IAcrylicBrush::IID,
+                IAcrylicBrush2::IID,
                 IAcrylicBrushFactory::IID
             ],
             [
                 GUID::from_u128(0x786f2b75_9aa0_454d_ae06_a2466e37c832),
                 GUID::from_u128(0x8806a321_1e06_422c_a1cc_01696559e021),
                 GUID::from_u128(0x79bbcf4e_cd66_4f1b_a8b6_cd6d2977c18d),
+                GUID::from_u128(0xc9645383_b19e_5ac0_86ff_3d90506dbcda),
                 GUID::from_u128(0x81a32568_f6cc_4013_8363_928ae23b7a61),
             ]
         );
+    }
+
+    #[test]
+    fn blur_is_pure_blur_while_acrylic_keeps_theme_tint() {
+        for opacity in [20, 40, 60, 80] {
+            assert_eq!(
+                glass_tint_opacity(protocol::BackgroundMode::Blur, opacity),
+                0.0
+            );
+            assert_eq!(
+                glass_tint_luminosity(protocol::BackgroundMode::Blur),
+                Some(0.0)
+            );
+            assert_eq!(
+                glass_tint_opacity(protocol::BackgroundMode::Acrylic, opacity),
+                f64::from(opacity) / 100.0
+            );
+            assert_eq!(
+                glass_tint_luminosity(protocol::BackgroundMode::Acrylic),
+                None
+            );
+        }
     }
 
     #[test]

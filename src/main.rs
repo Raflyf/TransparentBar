@@ -1147,7 +1147,7 @@ fn build_menu_items() -> Result<Vec<menu_ipc::MenuItemSpec>> {
         menu_ipc::MenuItemSpec {
             id: BACKGROUND_BLUR,
             label: "&Blur background".to_owned(),
-            description: "Use an untinted frosted-glass taskbar background. Requires Transparency effects enabled in Settings > Personalization > Colors."
+            description: "Use pure untinted blur on the taskbar background. Requires Transparency effects enabled in Settings > Personalization > Colors."
                 .to_owned(),
             checked: background_mode == BackgroundMode::Blur,
             separator_before: false,
@@ -1155,7 +1155,7 @@ fn build_menu_items() -> Result<Vec<menu_ipc::MenuItemSpec>> {
         menu_ipc::MenuItemSpec {
             id: BACKGROUND_ACRYLIC,
             label: "Acrylic bac&kground".to_owned(),
-            description: "Use a tinted frosted-glass taskbar background. Requires Transparency effects enabled in Settings > Personalization > Colors."
+            description: "Use theme-tinted acrylic glass at the selected Acrylic opacity. Requires Transparency effects enabled in Settings > Personalization > Colors."
                 .to_owned(),
             checked: background_mode == BackgroundMode::Acrylic,
             separator_before: false,
@@ -1163,7 +1163,7 @@ fn build_menu_items() -> Result<Vec<menu_ipc::MenuItemSpec>> {
         menu_ipc::MenuItemSpec {
             id: BACKGROUND_OPACITY,
             label: format!("Acrylic &opacity: {background_opacity}%"),
-            description: "Cycle the Acrylic tint opacity through 20%, 40%, 60%, and 80%.".to_owned(),
+            description: "Cycle the Acrylic tint opacity through 20%, 40%, 60%, and 80%. Transparent and Blur are not affected.".to_owned(),
             checked: false,
             separator_before: false,
         },
